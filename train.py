@@ -45,7 +45,7 @@ def main():
     
     # Handle empty dataset gracefully for setup phase
     if len(train_dataset) == 0:
-        print(f"No training data found in {args.data_dir}/train. Please add data to train.")
+        print(f"No training data found in {args.data_dir}. Please add data.")
         return
         
     train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True, num_workers=num_workers)
