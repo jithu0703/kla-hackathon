@@ -5,17 +5,14 @@ from torch.utils.data import Dataset
 import torchvision.transforms as transforms
 
 class RestorationDataset(Dataset):
-    def __init__(self, data_dir, split=None, transform=None):
+    def __init__(self, data_dir, transform=None):
         """
-        Supports both (NoisyLR, GT) and (input, target) subfolder layouts.
+        Loads pairs directly from data_dir/NoisyLR and data_dir/GT
+        or data_dir/input and data_dir/target.
         """
         self.data_dir = Path(data_dir)
-        
-        # If a split is provided and exists as a subdirectory, append it
-        if split and (self.data_dir / split).exists():
-            self.data_dir = self.data_dir / split
 
-        # Auto-detect folder names for inputs and targets
+        # Detect subfolder naming scheme
         if (self.data_dir / 'NoisyLR').exists() and (self.data_dir / 'GT').exists():
             self.input_dir = self.data_dir / 'NoisyLR'
             self.target_dir = self.data_dir / 'GT'
@@ -30,22 +27,17 @@ class RestorationDataset(Dataset):
         
         # Discover images
         if not self.input_dir.exists() or not self.target_dir.exists():
-            print(f"Warning: Could not find matching input/target directories in {self.data_dir}.")
+            print(f"Warning: Directories not found in {self.data_dir}")
             self.image_files = []
         else:
-            valid_extensions = ('.png', '.jpg', '.jpeg')
+            valid_extensions = ('.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp')
             self.image_files = sorted([
                 f.name for f in self.input_dir.iterdir() 
                 if f.suffix.lower() in valid_extensions
             ])
             
-            # Verify matching target pairs exist
-            valid_pairs = []
-            for f in self.image_files:
-                if (self.target_dir / f).exists():
-                    valid_pairs.append(f)
-                else:
-                    print(f"Warning: Target image missing for {f}")
+            # Verify target files exist
+            valid_pairs = [f for f in self.image_files if (self.target_dir / f).exists()]
             self.image_files = valid_pairs
             print(f"Successfully loaded {len(self.image_files)} paired images from {self.data_dir}")
 
