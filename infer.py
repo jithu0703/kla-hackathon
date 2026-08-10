@@ -1,0 +1,59 @@
+import argparse
+import os
+import torch
+from torchvision import transforms
+from PIL import Image
+from pathlib import Path
+
+from model import ResUNet
+
+def parse_args():
+    parser = argparse.ArgumentParser(description='Inference Script for KLA Restoration')
+    parser.add_argument('--model_path', type=str, required=True, help='Path to model checkpoint')
+    parser.add_argument('--input_dir', type=str, default='./data/val/input', help='Directory with input images')
+    parser.add_argument('--output_dir', type=str, default='./results', help='Directory to save outputs')
+    parser.add_argument('--device', type=str, default='cuda' if torch.cuda.is_available() else 'cpu', help='Device to use')
+    return parser.parse_args()
+
+def main():
+    args = parse_args()
+    device = torch.device(args.device)
+    
+    # Load Model
+    model = ResUNet().to(device)
+    checkpoint = torch.load(args.model_path, map_location=device)
+    model.load_state_dict(checkpoint['model_state_dict'])
+    model.eval()
+    
+    os.makedirs(args.output_dir, exist_ok=True)
+    input_path = Path(args.input_dir)
+    
+    if not input_path.exists():
+        print(f"Input directory {input_path} does not exist.")
+        return
+        
+    transform = transforms.ToTensor()
+    to_pil = transforms.ToPILImage()
+    
+    valid_extensions = ('.png', '.jpg', '.jpeg')
+    image_files = [f for f in input_path.iterdir() if f.suffix.lower() in valid_extensions]
+    
+    print(f"Found {len(image_files)} images for inference.")
+    
+    with torch.no_grad():
+        for img_file in image_files:
+            img = Image.open(img_file).convert('RGB')
+            input_tensor = transform(img).unsqueeze(0).to(device)
+            
+            output_tensor = model(input_tensor)
+            
+            # Post-process: clamp to [0,1] and convert to PIL
+            output_tensor = torch.clamp(output_tensor.squeeze(0), 0.0, 1.0)
+            output_img = to_pil(output_tensor.cpu())
+            
+            save_path = os.path.join(args.output_dir, img_file.name)
+            output_img.save(save_path)
+            print(f"Saved {save_path}")
+
+if __name__ == '__main__':
+    main()
