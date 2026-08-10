@@ -15,6 +15,7 @@ def parse_args():
     parser.add_argument('--device', type=str, default='cuda' if torch.cuda.is_available() else 'cpu', help='Device to use')
     parser.add_argument('--in_channels', type=int, default=1, help='Number of input channels')
     parser.add_argument('--out_channels', type=int, default=1, help='Number of output channels')
+    parser.add_argument('--scale_factor', type=int, default=1, help='Upscale factor if SR task')
     return parser.parse_args()
 
 def main():
@@ -46,6 +47,10 @@ def main():
         for img_file in image_files:
             img = Image.open(img_file).convert('RGB')
             input_tensor = transform(img).unsqueeze(0).to(device)
+            
+            import torch.nn.functional as F
+            if args.scale_factor > 1:
+                input_tensor = F.interpolate(input_tensor, scale_factor=args.scale_factor, mode='bilinear', align_corners=False)
             
             output_tensor = model(input_tensor)
             
