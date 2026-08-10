@@ -30,7 +30,7 @@ class RestorationDataset(Dataset):
             print(f"Warning: Directories not found in {self.data_dir}")
             self.image_files = []
         else:
-            valid_extensions = ('.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp')
+            valid_extensions = ('.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp', '.npy')
             self.image_files = sorted([
                 f.name for f in self.input_dir.iterdir() 
                 if f.suffix.lower() in valid_extensions
@@ -50,11 +50,30 @@ class RestorationDataset(Dataset):
         input_path = self.input_dir / img_name
         target_path = self.target_dir / img_name
         
-        input_img = Image.open(input_path).convert('RGB')
-        target_img = Image.open(target_path).convert('RGB')
-        
-        if self.transform:
-            input_img = self.transform(input_img)
-            target_img = self.transform(target_img)
+        if input_path.suffix.lower() == '.npy':
+            import numpy as np
+            import torch
+            input_img = np.load(input_path)
+            target_img = np.load(target_path)
+            
+            # Convert to Tensor directly for .npy
+            input_img = torch.from_numpy(input_img).float()
+            target_img = torch.from_numpy(target_img).float()
+            
+            # Ensure C, H, W layout
+            if input_img.ndim == 2:
+                input_img = input_img.unsqueeze(0)
+                target_img = target_img.unsqueeze(0)
+            elif input_img.ndim == 3 and input_img.shape[-1] <= 4:
+                input_img = input_img.permute(2, 0, 1)
+                target_img = target_img.permute(2, 0, 1)
+                
+        else:
+            input_img = Image.open(input_path).convert('RGB')
+            target_img = Image.open(target_path).convert('RGB')
+            
+            if self.transform:
+                input_img = self.transform(input_img)
+                target_img = self.transform(target_img)
             
         return input_img, target_img
