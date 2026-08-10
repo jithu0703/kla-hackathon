@@ -13,6 +13,8 @@ def parse_args():
     parser.add_argument('--input_dir', type=str, default='./data/val/input', help='Directory with input images')
     parser.add_argument('--output_dir', type=str, default='./results', help='Directory to save outputs')
     parser.add_argument('--device', type=str, default='cuda' if torch.cuda.is_available() else 'cpu', help='Device to use')
+    parser.add_argument('--in_channels', type=int, default=1, help='Number of input channels')
+    parser.add_argument('--out_channels', type=int, default=1, help='Number of output channels')
     return parser.parse_args()
 
 def main():
@@ -20,7 +22,7 @@ def main():
     device = torch.device(args.device)
     
     # Load Model
-    model = ResUNet().to(device)
+    model = ResUNet(n_channels=args.in_channels, n_classes=args.out_channels).to(device)
     checkpoint = torch.load(args.model_path, map_location=device)
     model.load_state_dict(checkpoint['model_state_dict'])
     model.eval()
