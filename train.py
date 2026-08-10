@@ -41,7 +41,7 @@ def main():
     optimizer = optim.Adam(model.parameters(), lr=args.lr)
     
     # Dataset and DataLoader
-    train_dataset = RestorationDataset(args.data_dir, split='train')
+    train_dataset = RestorationDataset(args.data_dir)
     
     # Handle empty dataset gracefully for setup phase
     if len(train_dataset) == 0:
