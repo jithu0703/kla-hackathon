@@ -17,6 +17,8 @@ def parse_args():
     parser.add_argument('--lr', type=float, default=1e-4, help='Learning rate')
     parser.add_argument('--preset', type=str, choices=['local', 'cloud'], default='local', help='Training preset')
     parser.add_argument('--device', type=str, default='cuda' if torch.cuda.is_available() else 'cpu', help='Device to use')
+    parser.add_argument('--in_channels', type=int, default=1, help='Number of input channels')
+    parser.add_argument('--out_channels', type=int, default=1, help='Number of output channels')
     return parser.parse_args()
 
 def main():
@@ -36,7 +38,7 @@ def main():
     print(f"Using device: {device}")
     
     # Model, Loss, Optimizer
-    model = ResUNet().to(device)
+    model = ResUNet(n_channels=args.in_channels, n_classes=args.out_channels).to(device)
     criterion = RestorationLoss().to(device)
     optimizer = optim.Adam(model.parameters(), lr=args.lr)
     
