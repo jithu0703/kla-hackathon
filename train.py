@@ -64,6 +64,11 @@ def main():
             inputs = inputs.to(device)
             targets = targets.to(device)
             
+            import torch.nn.functional as F
+            # Dynamically handle resolution mismatch (Super-Resolution)
+            if inputs.shape[-2:] != targets.shape[-2:]:
+                inputs = F.interpolate(inputs, size=targets.shape[-2:], mode='bilinear', align_corners=False)
+            
             optimizer.zero_grad()
             outputs = model(inputs)
             
