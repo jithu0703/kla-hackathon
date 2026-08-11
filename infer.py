@@ -1,167 +1,169 @@
 """
-Inference & Evaluation script to rank top 10 best and worst samples.
+Standalone inference script.
+
+Per submission requirements:
+  - Accepts (a) path to test images directory, (b) path to output directory.
+  - Loads the trained model, runs inference on ALL input images, writes
+    restored outputs to the output directory.
+  - Must run with NO manual edits.
+
+Usage:
+  python infer.py --input_dir /path/to/test_images --output_dir /path/to/outputs \
+                   --weights ./checkpoints/best_model.pt --base 32
+
+NOTE on target resolution: the model upsamples 2x by design (matches the
+128->256 and 256->512 pairs in the problem statement). This script infers
+the upscale factor from each input array/image's own dimensions -- it does
+NOT rely on filenames -- so it works regardless of naming convention.
+If KLA's actual test data uses a different scale factor, change UPSCALE_FACTOR
+below (single constant, one place to edit).
+
+Confirmed input format (matches training data): .npy arrays (KLA's
+NoisyLR/ folder). PNG/JPG/etc. images are also supported as a fallback in
+case the held-out test set is distributed differently.
+
+Output format: written as .npy if the input was .npy, or as PNG if the
+input was an image -- so outputs match whatever KLA's eval script expects
+to read back.
 """
 import argparse
 import os
+import time
 import glob
+
 import numpy as np
 import torch
 import torch.nn.functional as F
-import matplotlib.pyplot as plt
-from skimage.metrics import peak_signal_noise_ratio as psnr
-from skimage.metrics import structural_similarity as ssim
+from PIL import Image
 
 from model import RestorationUNet
 from io_utils import load_array
 
-UPSCALE_FACTOR = 2  # 128->256 or 256->512 per problem statement[cite: 1]
+IMG_EXTENSIONS = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
+ARRAY_EXTENSIONS = (".npy",)
+UPSCALE_FACTOR = 2  # 128->256 or 256->512, per problem statement
 
 
 def load_model(weights_path, base, device):
-    state = torch.load(weights_path, map_location=device, weights_only=False)
-    
-    if isinstance(state, dict) and "model_state_dict" in state:
-        state = state["model_state_dict"]
-        
-    if "enc1.block.0.weight" in state:
-        inferred_base = state["enc1.block.0.weight"].shape[0]
-        if inferred_base != base:
-            print(f"Auto-detected base channels: {inferred_base} (overriding --base {base})")
-            base = inferred_base
-
     model = RestorationUNet(in_ch=1, base=base)
+    state = torch.load(weights_path, map_location=device)
     model.load_state_dict(state)
     model.to(device)
     model.eval()
     return model
 
 
+def _load_input(path):
+    """
+    Returns (array, dtype_tag) where array is float32, shape (H,W), and
+    dtype_tag records enough info to save the output back in a matching
+    format ("npy_uint8", "npy_uint16", "npy_float", or "image").
+
+    Uses the same normalization rules as training (io_utils.load_array):
+    uint8/uint16 are exactly rescaled; float arrays with mild overshoot
+    outside [0,1] (the speckle-noise signature) are left UNCLIPPED, since
+    the model was trained on that same unclipped signal. Clipping here
+    but not during training would create a train/inference mismatch.
+    """
+    if str(path).endswith(".npy"):
+        raw = np.load(path)
+        raw = np.squeeze(raw)
+        if raw.dtype == np.uint8:
+            tag = "npy_uint8"
+        elif raw.dtype == np.uint16:
+            tag = "npy_uint16"
+        else:
+            tag = "npy_float"
+        arr = load_array(path).squeeze(0).numpy()  # shared logic, no early clipping
+        return arr, tag
+    else:
+        img = Image.open(path).convert("L")
+        arr = np.array(img, dtype=np.float32) / 255.0
+        return arr, "image"
+
+
+def _save_output(arr01, out_path, tag):
+    """arr01: float32 array in [0,1]. Saves in the format matching the input."""
+    if tag == "npy_uint8":
+        np.save(out_path, (arr01 * 255.0).round().astype(np.uint8))
+    elif tag == "npy_uint16":
+        np.save(out_path, (arr01 * 65535.0).round().astype(np.uint16))
+    elif tag == "npy_float":
+        np.save(out_path, arr01.astype(np.float32))
+    else:  # image
+        Image.fromarray((arr01 * 255.0).round().astype(np.uint8)).save(out_path)
+
+
 def restore_image(model, in_path, device):
-    arr = load_array(in_path).squeeze(0).numpy()
+    arr, tag = _load_input(in_path)
     h, w = arr.shape
     x = torch.from_numpy(arr).unsqueeze(0).unsqueeze(0)  # (1,1,H,W)
 
     target_h, target_w = h * UPSCALE_FACTOR, w * UPSCALE_FACTOR
+    # Wide safety bound (not [0,1]) -- matches dataset.py. Preserves the
+    # speckle-noise overshoot signal the model was trained on, while
+    # guarding against a rare extreme-outlier pixel destabilizing inference.
     x_up = F.interpolate(x, size=(target_h, target_w), mode="bicubic", align_corners=False)
     x_up = x_up.clamp(-3.0, 4.0).to(device)
 
     with torch.no_grad():
+        # Final output IS clamped -- the network's job is done, and both
+        # GT and any downstream image save/scoring expect valid [0,1].
         out = model(x_up).clamp(0, 1)
 
     out_arr = out.squeeze().cpu().numpy().astype(np.float32)
-    x_up_arr = x_up.squeeze().cpu().numpy().astype(np.float32)
-    x_up_arr = np.clip(x_up_arr, 0.0, 1.0)
-    
-    return x_up_arr, out_arr
-
-
-def save_three_panel_figure(input_arr, pred_arr, gt_arr, fname, psnr_val, ssim_val, rank_label, save_path):
-    """Generates the exact Matplotlib 3-panel plot: [Input | Model Prediction | Ground Truth]"""
-    fig, axes = plt.subplots(1, 3, figsize=(12, 4))
-    
-    # Title matching requested format
-    title_text = f"{fname} [{rank_label}]: PSNR={psnr_val:.2f}dB, SSIM={ssim_val:.4f}"
-    fig.suptitle(title_text, fontsize=12)
-
-    # Panel 1: Input
-    axes[0].imshow(input_arr, cmap='gray')
-    axes[0].set_title("Input (noisy LR)", fontsize=10)
-    axes[0].axis('off')
-
-    # Panel 2: Model prediction
-    axes[1].imshow(pred_arr, cmap='gray')
-    axes[1].set_title("Model prediction", fontsize=10)
-    axes[1].axis('off')
-
-    # Panel 3: Ground truth
-    axes[2].imshow(gt_arr, cmap='gray')
-    axes[2].set_title("Ground truth", fontsize=10)
-    axes[2].axis('off')
-
-    plt.tight_layout()
-    plt.savefig(save_path, bbox_inches='tight', dpi=150)
-    plt.close(fig)
+    return out_arr, tag
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--input_dir", type=str, required=True, help="Path to NoisyLR folder")
-    parser.add_argument("--gt_dir", type=str, required=True, help="Path to GT folder")
-    parser.add_argument("--output_dir", type=str, required=True, help="Directory to store top/worst plots")
+    parser.add_argument("--input_dir", type=str, required=True)
+    parser.add_argument("--output_dir", type=str, required=True)
     parser.add_argument("--weights", type=str, default="./checkpoints/best_model.pt")
-    parser.add_argument("--base", type=int, default=64)
+    parser.add_argument("--base", type=int, default=32,
+                         help="Must match the base channel count used when the "
+                              "weights file was trained (32=local preset, 64=cloud preset).")
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Using device: {device}")
 
+    if not os.path.isfile(args.weights):
+        raise FileNotFoundError(
+            f"Weights file not found at {args.weights}. "
+            f"Make sure best_model.pt is included in the repository "
+            f"and this path is correct."
+        )
+
     model = load_model(args.weights, args.base, device)
-    
-    best_dir = os.path.join(args.output_dir, "top_10_best")
-    worst_dir = os.path.join(args.output_dir, "top_10_worst")
-    os.makedirs(best_dir, exist_ok=True)
-    os.makedirs(worst_dir, exist_ok=True)
 
-    input_files = sorted(glob.glob(os.path.join(args.input_dir, "*.npy")))
+    os.makedirs(args.output_dir, exist_ok=True)
+
+    input_files = []
+    for ext in ARRAY_EXTENSIONS + IMG_EXTENSIONS:
+        input_files.extend(glob.glob(os.path.join(args.input_dir, f"*{ext}")))
+    input_files = sorted(input_files)
+
     if not input_files:
-        raise RuntimeError(f"No .npy files found in {args.input_dir}")
+        raise RuntimeError(f"No .npy or image files found in {args.input_dir}")
 
-    print(f"Evaluating {len(input_files)} total images...")
-    results = []
+    print(f"Found {len(input_files)} inputs. Running inference...")
+    total_time = 0.0
 
-    for i, in_path in enumerate(input_files, 1):
-        fname = os.path.basename(in_path)
-        gt_path = os.path.join(args.gt_dir, fname)
+    for i, path in enumerate(input_files, 1):
+        fname = os.path.basename(path)
+        t0 = time.time()
+        restored_arr, tag = restore_image(model, path, device)
+        dt = time.time() - t0
+        total_time += dt
 
-        if not os.path.exists(gt_path):
-            continue
+        out_path = os.path.join(args.output_dir, fname)
+        _save_output(restored_arr, out_path, tag)
+        print(f"  [{i}/{len(input_files)}] {fname} -> {out_path} ({dt*1000:.1f} ms)")
 
-        # Run inference and load ground truth
-        input_arr, pred_arr = restore_image(model, in_path, device)
-        gt_arr = load_array(gt_path).squeeze(0).numpy().astype(np.float32)
-        gt_arr = np.clip(gt_arr, 0.0, 1.0)
-
-        # Calculate PSNR & SSIM
-        data_range = 1.0
-        p_val = psnr(gt_arr, pred_arr, data_range=data_range)
-        s_val = ssim(gt_arr, pred_arr, data_range=data_range)
-
-        results.append({
-            'fname': fname,
-            'input_arr': input_arr,
-            'pred_arr': pred_arr,
-            'gt_arr': gt_arr,
-            'psnr': p_val,
-            'ssim': s_val
-        })
-
-        if i % 100 == 0 or i == len(input_files):
-            print(f"Processed [{i}/{len(input_files)}] images...")
-
-    # Sort results by PSNR score
-    results = sorted(results, key=lambda x: x['psnr'], reverse=True)
-
-    # Save Top 10 Best Cases
-    print("\nSaving Top 10 Best Cases...")
-    for idx, item in enumerate(results[:10], 1):
-        save_path = os.path.join(best_dir, f"best_{idx:02d}_{item['fname'].replace('.npy', '.png')}")
-        save_three_panel_figure(
-            item['input_arr'], item['pred_arr'], item['gt_arr'],
-            item['fname'], item['psnr'], item['ssim'],
-            f"BEST #{idx}", save_path
-        )
-
-    # Save Top 10 Worst Cases
-    print("Saving Top 10 Worst Cases...")
-    for idx, item in enumerate(results[-10:], 1):
-        save_path = os.path.join(worst_dir, f"worst_{idx:02d}_{item['fname'].replace('.npy', '.png')}")
-        save_three_panel_figure(
-            item['input_arr'], item['pred_arr'], item['gt_arr'],
-            item['fname'], item['psnr'], item['ssim'],
-            f"WORST #{idx}", save_path
-        )
-
-    print(f"\nEvaluation complete! Saved 20 total plots to {args.output_dir}")
+    avg_ms = (total_time / len(input_files)) * 1000
+    print(f"\nDone. Average inference time: {avg_ms:.1f} ms/image")
+    print(f"Outputs written to: {args.output_dir}")
 
 
 if __name__ == "__main__":
