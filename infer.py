@@ -1,30 +1,5 @@
 """
-Standalone inference script.
-
-Per submission requirements:
-  - Accepts (a) path to test images directory, (b) path to output directory.
-  - Loads the trained model, runs inference on ALL input images, writes
-    restored outputs to the output directory.
-  - Must run with NO manual edits.
-
-Usage:
-  python infer.py --input_dir /path/to/test_images --output_dir /path/to/outputs \
-                   --weights ./checkpoints/best_model.pt --base 32
-
-NOTE on target resolution: the model upsamples 2x by design (matches the
-128->256 and 256->512 pairs in the problem statement). This script infers
-the upscale factor from each input array/image's own dimensions -- it does
-NOT rely on filenames -- so it works regardless of naming convention.
-If KLA's actual test data uses a different scale factor, change UPSCALE_FACTOR
-below (single constant, one place to edit).
-
-Confirmed input format (matches training data): .npy arrays (KLA's
-NoisyLR/ folder). PNG/JPG/etc. images are also supported as a fallback in
-case the held-out test set is distributed differently.
-
-Output format: written as .npy if the input was .npy, or as PNG if the
-input was an image -- so outputs match whatever KLA's eval script expects
-to read back.
+Standalone inference script with side-by-side PNG export option.
 """
 import argparse
 import os
@@ -41,12 +16,24 @@ from io_utils import load_array
 
 IMG_EXTENSIONS = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
 ARRAY_EXTENSIONS = (".npy",)
-UPSCALE_FACTOR = 2  # 128->256 or 256->512, per problem statement
+UPSCALE_FACTOR = 2  # 128->256 or 256->512 per problem statement[cite: 1, 4]
 
 
 def load_model(weights_path, base, device):
-    model = RestorationUNet(in_ch=1, base=base)
     state = torch.load(weights_path, map_location=device)
+    
+    # Handle checkpoint dictionary formats[cite: 3]
+    if isinstance(state, dict) and "model_state_dict" in state:
+        state = state["model_state_dict"]
+        
+    # Auto-detect base channel size from checkpoint weights
+    if "enc1.block.0.weight" in state:
+        inferred_base = state["enc1.block.0.weight"].shape[0]
+        if inferred_base != base:
+            print(f"Auto-detected base channels: {inferred_base} (overriding --base {base})")
+            base = inferred_base
+
+    model = RestorationUNet(in_ch=1, base=base)
     model.load_state_dict(state)
     model.to(device)
     model.eval()
@@ -54,44 +41,13 @@ def load_model(weights_path, base, device):
 
 
 def _load_input(path):
-    """
-    Returns (array, dtype_tag) where array is float32, shape (H,W), and
-    dtype_tag records enough info to save the output back in a matching
-    format ("npy_uint8", "npy_uint16", "npy_float", or "image").
-
-    Uses the same normalization rules as training (io_utils.load_array):
-    uint8/uint16 are exactly rescaled; float arrays with mild overshoot
-    outside [0,1] (the speckle-noise signature) are left UNCLIPPED, since
-    the model was trained on that same unclipped signal. Clipping here
-    but not during training would create a train/inference mismatch.
-    """
     if str(path).endswith(".npy"):
-        raw = np.load(path)
-        raw = np.squeeze(raw)
-        if raw.dtype == np.uint8:
-            tag = "npy_uint8"
-        elif raw.dtype == np.uint16:
-            tag = "npy_uint16"
-        else:
-            tag = "npy_float"
-        arr = load_array(path).squeeze(0).numpy()  # shared logic, no early clipping
-        return arr, tag
+        arr = load_array(path).squeeze(0).numpy()
+        return arr, "npy"
     else:
         img = Image.open(path).convert("L")
         arr = np.array(img, dtype=np.float32) / 255.0
         return arr, "image"
-
-
-def _save_output(arr01, out_path, tag):
-    """arr01: float32 array in [0,1]. Saves in the format matching the input."""
-    if tag == "npy_uint8":
-        np.save(out_path, (arr01 * 255.0).round().astype(np.uint8))
-    elif tag == "npy_uint16":
-        np.save(out_path, (arr01 * 65535.0).round().astype(np.uint16))
-    elif tag == "npy_float":
-        np.save(out_path, arr01.astype(np.float32))
-    else:  # image
-        Image.fromarray((arr01 * 255.0).round().astype(np.uint8)).save(out_path)
 
 
 def restore_image(model, in_path, device):
@@ -100,19 +56,30 @@ def restore_image(model, in_path, device):
     x = torch.from_numpy(arr).unsqueeze(0).unsqueeze(0)  # (1,1,H,W)
 
     target_h, target_w = h * UPSCALE_FACTOR, w * UPSCALE_FACTOR
-    # Wide safety bound (not [0,1]) -- matches dataset.py. Preserves the
-    # speckle-noise overshoot signal the model was trained on, while
-    # guarding against a rare extreme-outlier pixel destabilizing inference.
     x_up = F.interpolate(x, size=(target_h, target_w), mode="bicubic", align_corners=False)
     x_up = x_up.clamp(-3.0, 4.0).to(device)
 
     with torch.no_grad():
-        # Final output IS clamped -- the network's job is done, and both
-        # GT and any downstream image save/scoring expect valid [0,1].
         out = model(x_up).clamp(0, 1)
 
     out_arr = out.squeeze().cpu().numpy().astype(np.float32)
-    return out_arr, tag
+    
+    # Upsample input array to match restored output resolution for side-by-side concatenation
+    x_up_arr = x_up.squeeze().cpu().numpy().astype(np.float32)
+    x_up_arr = np.clip(x_up_arr, 0.0, 1.0)
+    
+    return x_up_arr, out_arr
+
+
+def save_side_by_side_png(input_arr, output_arr, save_path):
+    """Concatenates input and output horizontally and saves as a single PNG."""
+    input_uint8 = (input_arr * 255.0).round().astype(np.uint8)
+    output_uint8 = (output_arr * 255.0).round().astype(np.uint8)
+    
+    # Concatenate side-by-side along width (axis 1)
+    side_by_side = np.hstack((input_uint8, output_uint8))
+    
+    Image.fromarray(side_by_side, mode="L").save(save_path)
 
 
 def main():
@@ -120,23 +87,15 @@ def main():
     parser.add_argument("--input_dir", type=str, required=True)
     parser.add_argument("--output_dir", type=str, required=True)
     parser.add_argument("--weights", type=str, default="./checkpoints/best_model.pt")
-    parser.add_argument("--base", type=int, default=32,
-                         help="Must match the base channel count used when the "
-                              "weights file was trained (32=local preset, 64=cloud preset).")
+    parser.add_argument("--base", type=int, default=64)
+    parser.add_argument("--num_samples", type=int, default=None, 
+                        help="Limit inference to first N images.")
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Using device: {device}")
 
-    if not os.path.isfile(args.weights):
-        raise FileNotFoundError(
-            f"Weights file not found at {args.weights}. "
-            f"Make sure best_model.pt is included in the repository "
-            f"and this path is correct."
-        )
-
     model = load_model(args.weights, args.base, device)
-
     os.makedirs(args.output_dir, exist_ok=True)
 
     input_files = []
@@ -145,25 +104,25 @@ def main():
     input_files = sorted(input_files)
 
     if not input_files:
-        raise RuntimeError(f"No .npy or image files found in {args.input_dir}")
+        raise RuntimeError(f"No files found in {args.input_dir}")
 
-    print(f"Found {len(input_files)} inputs. Running inference...")
-    total_time = 0.0
+    # Limit to N files if --num_samples is passed
+    if args.num_samples is not None:
+        input_files = input_files[:args.num_samples]
+
+    print(f"Generating side-by-side PNGs for {len(input_files)} images...")
 
     for i, path in enumerate(input_files, 1):
-        fname = os.path.basename(path)
-        t0 = time.time()
-        restored_arr, tag = restore_image(model, path, device)
-        dt = time.time() - t0
-        total_time += dt
+        input_arr_up, restored_arr = restore_image(model, path, device)
 
-        out_path = os.path.join(args.output_dir, fname)
-        _save_output(restored_arr, out_path, tag)
-        print(f"  [{i}/{len(input_files)}] {fname} -> {out_path} ({dt*1000:.1f} ms)")
+        # Output format: output_1.png, output_2.png, ...
+        out_filename = f"output_{i}.png"
+        out_path = os.path.join(args.output_dir, out_filename)
+        
+        save_side_by_side_png(input_arr_up, restored_arr, out_path)
+        print(f"  [{i}/{len(input_files)}] Saved side-by-side: {out_path}")
 
-    avg_ms = (total_time / len(input_files)) * 1000
-    print(f"\nDone. Average inference time: {avg_ms:.1f} ms/image")
-    print(f"Outputs written to: {args.output_dir}")
+    print(f"\nCompleted! Outputs saved to: {args.output_dir}")
 
 
 if __name__ == "__main__":
