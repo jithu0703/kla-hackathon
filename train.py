@@ -124,7 +124,19 @@ def train(args):
 
             with torch.amp.autocast(device, enabled=args.use_amp):
                 pred = model(deg)
-                loss, _ = loss_fn(pred, gt)
+
+            # Loss computed OUTSIDE autocast, forced to real fp32. Merely
+            # calling .float() on a tensor is NOT enough to protect it if
+            # this code runs inside an active autocast region -- autocast
+            # intercepts eligible ops (conv2d, used throughout SSIM/edge
+            # loss) and casts them back to fp16 regardless of the tensor's
+            # declared dtype. SSIM's variance term (E[x^2] - E[x]^2, a
+            # subtraction of close numbers) is exactly the kind of op that
+            # silently breaks under fp16 rounding -- explicitly disabling
+            # autocast here, not just casting tensors, is what actually
+            # fixes it.
+            with torch.amp.autocast(device, enabled=False):
+                loss, _ = loss_fn(pred.float(), gt.float())
 
             # Check BEFORE backward() -- this is the critical ordering fix.
             # Calling backward() on a non-finite loss injects NaN into the

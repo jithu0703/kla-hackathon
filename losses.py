@@ -119,10 +119,13 @@ class RestorationLoss(nn.Module):
         self.w_edge = w_edge
 
     def forward(self, pred, target):
-        # Force fp32 for the whole loss computation -- called from inside an
-        # autocast block during training, but restoration losses (especially
-        # SSIM's variance terms) are numerically sensitive and shouldn't run
-        # in fp16.
+        # Note: this .float() alone is NOT sufficient protection if this
+        # function is called from inside an active autocast() region --
+        # autocast will still downcast eligible ops (conv2d, used inside
+        # ssim_loss and edge_loss below) back to fp16 regardless of the
+        # tensor's declared dtype. The actual fix is at the call site
+        # (train.py), which now wraps this call in autocast(enabled=False).
+        # This float() is kept as defense-in-depth for any other caller.
         pred = pred.float()
         target = target.float()
         l_char = self.charbonnier(pred, target)
