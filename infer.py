@@ -13,10 +13,18 @@ Usage:
 
 NOTE on target resolution: the model upsamples 2x by design (matches the
 128->256 and 256->512 pairs in the problem statement). This script infers
-the upscale factor from each input image's own dimensions -- it does NOT
-rely on filenames -- so it works regardless of naming convention.
-If KLA's actual test images use a different scale factor, change UPSCALE_FACTOR
+the upscale factor from each input array/image's own dimensions -- it does
+NOT rely on filenames -- so it works regardless of naming convention.
+If KLA's actual test data uses a different scale factor, change UPSCALE_FACTOR
 below (single constant, one place to edit).
+
+Confirmed input format (matches training data): .npy arrays (KLA's
+NoisyLR/ folder). PNG/JPG/etc. images are also supported as a fallback in
+case the held-out test set is distributed differently.
+
+Output format: written as .npy if the input was .npy, or as PNG if the
+input was an image -- so outputs match whatever KLA's eval script expects
+to read back.
 """
 import argparse
 import os
@@ -29,8 +37,10 @@ import torch.nn.functional as F
 from PIL import Image
 
 from model import RestorationUNet
+from io_utils import load_array
 
 IMG_EXTENSIONS = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
+ARRAY_EXTENSIONS = (".npy",)
 UPSCALE_FACTOR = 2  # 128->256 or 256->512, per problem statement
 
 
@@ -43,21 +53,65 @@ def load_model(weights_path, base, device):
     return model
 
 
-def restore_image(model, img_path, device):
-    img = Image.open(img_path).convert("L")
-    w, h = img.size
-    arr = np.array(img, dtype=np.float32) / 255.0
+def _load_input(path):
+    """
+    Returns (array, dtype_tag) where array is float32, shape (H,W), and
+    dtype_tag records enough info to save the output back in a matching
+    format ("npy_uint8", "npy_uint16", "npy_float", or "image").
+
+    Uses the same normalization rules as training (io_utils.load_array):
+    uint8/uint16 are exactly rescaled; float arrays with mild overshoot
+    outside [0,1] (the speckle-noise signature) are left UNCLIPPED, since
+    the model was trained on that same unclipped signal. Clipping here
+    but not during training would create a train/inference mismatch.
+    """
+    if str(path).endswith(".npy"):
+        raw = np.load(path)
+        raw = np.squeeze(raw)
+        if raw.dtype == np.uint8:
+            tag = "npy_uint8"
+        elif raw.dtype == np.uint16:
+            tag = "npy_uint16"
+        else:
+            tag = "npy_float"
+        arr = load_array(path).squeeze(0).numpy()  # shared logic, no early clipping
+        return arr, tag
+    else:
+        img = Image.open(path).convert("L")
+        arr = np.array(img, dtype=np.float32) / 255.0
+        return arr, "image"
+
+
+def _save_output(arr01, out_path, tag):
+    """arr01: float32 array in [0,1]. Saves in the format matching the input."""
+    if tag == "npy_uint8":
+        np.save(out_path, (arr01 * 255.0).round().astype(np.uint8))
+    elif tag == "npy_uint16":
+        np.save(out_path, (arr01 * 65535.0).round().astype(np.uint16))
+    elif tag == "npy_float":
+        np.save(out_path, arr01.astype(np.float32))
+    else:  # image
+        Image.fromarray((arr01 * 255.0).round().astype(np.uint8)).save(out_path)
+
+
+def restore_image(model, in_path, device):
+    arr, tag = _load_input(in_path)
+    h, w = arr.shape
     x = torch.from_numpy(arr).unsqueeze(0).unsqueeze(0)  # (1,1,H,W)
 
     target_h, target_w = h * UPSCALE_FACTOR, w * UPSCALE_FACTOR
+    # NOT clamped -- matches training (dataset.py), where the model learns
+    # from the same unclipped, mildly-out-of-range signal.
     x_up = F.interpolate(x, size=(target_h, target_w), mode="bicubic", align_corners=False)
-    x_up = x_up.clamp(0, 1).to(device)
+    x_up = x_up.to(device)
 
     with torch.no_grad():
+        # Final output IS clamped -- the network's job is done, and both
+        # GT and any downstream image save/scoring expect valid [0,1].
         out = model(x_up).clamp(0, 1)
 
-    out_np = (out.squeeze().cpu().numpy() * 255.0).round().astype(np.uint8)
-    return out_np
+    out_arr = out.squeeze().cpu().numpy().astype(np.float32)
+    return out_arr, tag
 
 
 def main():
@@ -85,25 +139,25 @@ def main():
     os.makedirs(args.output_dir, exist_ok=True)
 
     input_files = []
-    for ext in IMG_EXTENSIONS:
+    for ext in ARRAY_EXTENSIONS + IMG_EXTENSIONS:
         input_files.extend(glob.glob(os.path.join(args.input_dir, f"*{ext}")))
     input_files = sorted(input_files)
 
     if not input_files:
-        raise RuntimeError(f"No images found in {args.input_dir}")
+        raise RuntimeError(f"No .npy or image files found in {args.input_dir}")
 
-    print(f"Found {len(input_files)} images. Running inference...")
+    print(f"Found {len(input_files)} inputs. Running inference...")
     total_time = 0.0
 
     for i, path in enumerate(input_files, 1):
         fname = os.path.basename(path)
         t0 = time.time()
-        restored = restore_image(model, path, device)
+        restored_arr, tag = restore_image(model, path, device)
         dt = time.time() - t0
         total_time += dt
 
         out_path = os.path.join(args.output_dir, fname)
-        Image.fromarray(restored).save(out_path)
+        _save_output(restored_arr, out_path, tag)
         print(f"  [{i}/{len(input_files)}] {fname} -> {out_path} ({dt*1000:.1f} ms)")
 
     avg_ms = (total_time / len(input_files)) * 1000

@@ -10,11 +10,12 @@ Confirmed KLA dataset layout (train split):
 Files are .npy arrays, not standard images -- loaded with np.load(), not PIL.
 Pairing is by identical filename across the two folders.
 
-Value range / dtype of the .npy arrays is auto-detected per-array (see
-_load_array below): uint8 -> /255, uint16 -> /65535, float already <=1.5 max
--> used as-is, float with a larger range -> min-max normalized. If your
-actual arrays don't fit one of these cases, tell me the dtype/min/max from
-running the diagnostic block at the bottom of this file and I'll adjust.
+Value range / dtype handling lives in io_utils.py (shared with infer.py so
+the two never drift apart). Confirmed from real data: GT is float32 in
+[0,1]; NoisyLR is float32 with mild overshoot outside [0,1] (observed
+min=-0.0026, max=1.3258) from speckle noise -- this overshoot is left
+UNCLIPPED on load since it's a real signal of where the noise is, not
+something to hide from the model before training even starts.
 
 Falls back to legacy image-file layouts (PNG/JPG in degraded/ground_truth
 or suffix-named files) if no GT/NoisyLR folders are found, so this also
@@ -29,6 +30,8 @@ import torch
 from torch.utils.data import Dataset
 import torch.nn.functional as F
 from PIL import Image
+
+from io_utils import load_array
 
 
 IMG_EXTENSIONS = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
@@ -102,43 +105,10 @@ class RestorationDataset(Dataset):
 
     def _load_gray(self, path):
         if str(path).endswith(".npy"):
-            return self._load_array(path)
+            return load_array(path)  # shared with infer.py -- see io_utils.py
         img = Image.open(path).convert("L")
         arr = np.array(img, dtype=np.float32) / 255.0
         return torch.from_numpy(arr).unsqueeze(0)  # (1, H, W)
-
-    @staticmethod
-    def _load_array(path):
-        """
-        Loads a .npy array and normalizes to [0, 1] float32.
-        Handles common dtype/range cases defensively since the exact
-        format wasn't confirmed ahead of time:
-          - uint8            -> divide by 255
-          - uint16           -> divide by 65535
-          - float, max<=1.5  -> assume already in [0,1], used as-is
-          - float, larger    -> min-max normalized to [0,1]
-        Squeezes any singleton channel dim so shape is always (H, W)
-        before being unsqueezed to (1, H, W).
-        """
-        arr = np.load(path)
-        arr = np.squeeze(arr)  # drop (H,W,1) or (1,H,W) style singleton dims
-
-        if arr.dtype == np.uint8:
-            arr = arr.astype(np.float32) / 255.0
-        elif arr.dtype == np.uint16:
-            arr = arr.astype(np.float32) / 65535.0
-        else:
-            arr = arr.astype(np.float32)
-            amax = float(arr.max()) if arr.size > 0 else 1.0
-            amin = float(arr.min()) if arr.size > 0 else 0.0
-            if amax > 1.5:  # not already normalized
-                if amax > amin:
-                    arr = (arr - amin) / (amax - amin)
-                else:
-                    arr = np.zeros_like(arr)
-
-        arr = np.clip(arr, 0.0, 1.0)
-        return torch.from_numpy(arr).float().unsqueeze(0)  # (1, H, W)
 
     def __getitem__(self, idx):
         deg_path, gt_path = self.pairs[idx]
@@ -149,10 +119,14 @@ class RestorationDataset(Dataset):
 
         # Bicubic-upsample the degraded image to ground-truth resolution.
         # This is done here so the model always receives matched spatial dims.
+        # Deliberately NOT clamped to [0,1] -- NoisyLR arrays can legitimately
+        # overshoot that range (observed up to ~1.33) due to speckle noise,
+        # and that overshoot is a useful signal for the model, not noise to
+        # scrub before the model even sees it.
         degraded_up = F.interpolate(
             degraded.unsqueeze(0), size=(target_h, target_w),
             mode="bicubic", align_corners=False
-        ).squeeze(0).clamp(0, 1)
+        ).squeeze(0)
 
         if self.train:
             degraded_up, gt = self._random_crop(degraded_up, gt, self.patch_size)
