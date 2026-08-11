@@ -54,6 +54,15 @@ class RestorationUNet(nn.Module):
         self.dec1 = ConvBlock(base * 2, base)
 
         self.out = nn.Conv2d(base, in_ch, 1)
+        # Zero-init the residual head: at initialization, the network should
+        # output residual ~= 0, i.e. output ~= x_upsampled (the bicubic
+        # image), which is already a reasonable starting point. Without
+        # this, the randomly-initialized head adds essentially random noise
+        # on top of the bicubic input on epoch 1, which can score *worse*
+        # than doing nothing -- exactly the "very bad output early on"
+        # symptom this fixes.
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
 
     def forward(self, x_upsampled):
         """
