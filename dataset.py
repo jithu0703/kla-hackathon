@@ -119,14 +119,16 @@ class RestorationDataset(Dataset):
 
         # Bicubic-upsample the degraded image to ground-truth resolution.
         # This is done here so the model always receives matched spatial dims.
-        # Deliberately NOT clamped to [0,1] -- NoisyLR arrays can legitimately
-        # overshoot that range (observed up to ~1.33) due to speckle noise,
-        # and that overshoot is a useful signal for the model, not noise to
-        # scrub before the model even sees it.
+        # Kept UNCLIPPED to [0,1] -- NoisyLR arrays can legitimately overshoot
+        # that range (observed up to ~1.33) due to speckle noise, and that
+        # overshoot is a useful signal for the model. We DO apply a wide
+        # safety bound (-3, 4) purely to guard against a rare corrupted/
+        # extreme outlier pixel destabilizing training under fp16 -- this is
+        # far outside the normal noise range so it won't touch real signal.
         degraded_up = F.interpolate(
             degraded.unsqueeze(0), size=(target_h, target_w),
             mode="bicubic", align_corners=False
-        ).squeeze(0)
+        ).squeeze(0).clamp(-3.0, 4.0)
 
         if self.train:
             degraded_up, gt = self._random_crop(degraded_up, gt, self.patch_size)

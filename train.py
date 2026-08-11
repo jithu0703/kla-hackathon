@@ -91,11 +91,20 @@ def train(args):
             scaler.scale(loss).backward()
 
             if (step + 1) % args.grad_accum_steps == 0:
+                # Unscale before clipping so the max-norm is measured on
+                # real gradient magnitudes, not the AMP-scaled ones.
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad()
 
-            running_loss += loss.item() * args.grad_accum_steps
+            loss_value = loss.item() * args.grad_accum_steps
+            if not torch.isfinite(torch.tensor(loss_value)):
+                print(f"  [warning] non-finite loss at epoch {epoch} step {step}, skipping batch")
+                optimizer.zero_grad()
+                continue
+            running_loss += loss_value
 
         scheduler.step()
         avg_loss = running_loss / len(train_loader)

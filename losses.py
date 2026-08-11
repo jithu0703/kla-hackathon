@@ -46,7 +46,18 @@ def _create_ssim_window(window_size, device, dtype):
 
 
 def ssim(pred, target, window_size=11, data_range=1.0):
-    """Single-channel SSIM. pred/target: (B,1,H,W), values in [0, data_range]."""
+    """
+    Single-channel SSIM. pred/target: (B,1,H,W), values in [0, data_range].
+
+    Always computed in float32 regardless of the caller's autocast context.
+    sigma^2 = E[x^2] - E[x]^2 is a subtraction of two close numbers -- under
+    fp16 this can round to slightly negative, and since it sits in this
+    function's denominator, that alone is enough to produce inf/NaN within
+    a step or two. Forcing float32 here, plus clamping variances to >=0 as
+    a second line of defense, closes that off.
+    """
+    pred = pred.float()
+    target = target.float()
     device, dtype = pred.device, pred.dtype
     window = _create_ssim_window(window_size, device, dtype)
     pad = window_size // 2
@@ -56,8 +67,8 @@ def ssim(pred, target, window_size=11, data_range=1.0):
 
     mu_p_sq, mu_t_sq, mu_pt = mu_p * mu_p, mu_t * mu_t, mu_p * mu_t
 
-    sigma_p_sq = F.conv2d(pred * pred, window, padding=pad) - mu_p_sq
-    sigma_t_sq = F.conv2d(target * target, window, padding=pad) - mu_t_sq
+    sigma_p_sq = (F.conv2d(pred * pred, window, padding=pad) - mu_p_sq).clamp(min=0)
+    sigma_t_sq = (F.conv2d(target * target, window, padding=pad) - mu_t_sq).clamp(min=0)
     sigma_pt = F.conv2d(pred * target, window, padding=pad) - mu_pt
 
     C1 = (0.01 * data_range) ** 2
@@ -108,6 +119,12 @@ class RestorationLoss(nn.Module):
         self.w_edge = w_edge
 
     def forward(self, pred, target):
+        # Force fp32 for the whole loss computation -- called from inside an
+        # autocast block during training, but restoration losses (especially
+        # SSIM's variance terms) are numerically sensitive and shouldn't run
+        # in fp16.
+        pred = pred.float()
+        target = target.float()
         l_char = self.charbonnier(pred, target)
         l_ssim = self.ssim_loss(pred, target)
         l_edge = self.edge_loss(pred, target)

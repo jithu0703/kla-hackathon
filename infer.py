@@ -100,10 +100,11 @@ def restore_image(model, in_path, device):
     x = torch.from_numpy(arr).unsqueeze(0).unsqueeze(0)  # (1,1,H,W)
 
     target_h, target_w = h * UPSCALE_FACTOR, w * UPSCALE_FACTOR
-    # NOT clamped -- matches training (dataset.py), where the model learns
-    # from the same unclipped, mildly-out-of-range signal.
+    # Wide safety bound (not [0,1]) -- matches dataset.py. Preserves the
+    # speckle-noise overshoot signal the model was trained on, while
+    # guarding against a rare extreme-outlier pixel destabilizing inference.
     x_up = F.interpolate(x, size=(target_h, target_w), mode="bicubic", align_corners=False)
-    x_up = x_up.to(device)
+    x_up = x_up.clamp(-3.0, 4.0).to(device)
 
     with torch.no_grad():
         # Final output IS clamped -- the network's job is done, and both
