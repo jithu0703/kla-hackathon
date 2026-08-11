@@ -1,32 +1,28 @@
 """
-Standalone inference script with side-by-side PNG export option.
+Inference & Evaluation script to rank top 10 best and worst samples.
 """
 import argparse
 import os
-import time
 import glob
-
 import numpy as np
 import torch
 import torch.nn.functional as F
-from PIL import Image
+import matplotlib.pyplot as plt
+from skimage.metrics import peak_signal_noise_ratio as psnr
+from skimage.metrics import structural_similarity as ssim
 
 from model import RestorationUNet
 from io_utils import load_array
 
-IMG_EXTENSIONS = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
-ARRAY_EXTENSIONS = (".npy",)
-UPSCALE_FACTOR = 2  # 128->256 or 256->512 per problem statement[cite: 1, 4]
+UPSCALE_FACTOR = 2  # 128->256 or 256->512 per problem statement[cite: 1]
 
 
 def load_model(weights_path, base, device):
-    state = torch.load(weights_path, map_location=device)
+    state = torch.load(weights_path, map_location=device, weights_only=False)
     
-    # Handle checkpoint dictionary formats[cite: 3]
     if isinstance(state, dict) and "model_state_dict" in state:
         state = state["model_state_dict"]
         
-    # Auto-detect base channel size from checkpoint weights
     if "enc1.block.0.weight" in state:
         inferred_base = state["enc1.block.0.weight"].shape[0]
         if inferred_base != base:
@@ -40,18 +36,8 @@ def load_model(weights_path, base, device):
     return model
 
 
-def _load_input(path):
-    if str(path).endswith(".npy"):
-        arr = load_array(path).squeeze(0).numpy()
-        return arr, "npy"
-    else:
-        img = Image.open(path).convert("L")
-        arr = np.array(img, dtype=np.float32) / 255.0
-        return arr, "image"
-
-
 def restore_image(model, in_path, device):
-    arr, tag = _load_input(in_path)
+    arr = load_array(in_path).squeeze(0).numpy()
     h, w = arr.shape
     x = torch.from_numpy(arr).unsqueeze(0).unsqueeze(0)  # (1,1,H,W)
 
@@ -63,66 +49,119 @@ def restore_image(model, in_path, device):
         out = model(x_up).clamp(0, 1)
 
     out_arr = out.squeeze().cpu().numpy().astype(np.float32)
-    
-    # Upsample input array to match restored output resolution for side-by-side concatenation
     x_up_arr = x_up.squeeze().cpu().numpy().astype(np.float32)
     x_up_arr = np.clip(x_up_arr, 0.0, 1.0)
     
     return x_up_arr, out_arr
 
 
-def save_side_by_side_png(input_arr, output_arr, save_path):
-    """Concatenates input and output horizontally and saves as a single PNG."""
-    input_uint8 = (input_arr * 255.0).round().astype(np.uint8)
-    output_uint8 = (output_arr * 255.0).round().astype(np.uint8)
+def save_three_panel_figure(input_arr, pred_arr, gt_arr, fname, psnr_val, ssim_val, rank_label, save_path):
+    """Generates the exact Matplotlib 3-panel plot: [Input | Model Prediction | Ground Truth]"""
+    fig, axes = plt.subplots(1, 3, figsize=(12, 4))
     
-    # Concatenate side-by-side along width (axis 1)
-    side_by_side = np.hstack((input_uint8, output_uint8))
-    
-    Image.fromarray(side_by_side, mode="L").save(save_path)
+    # Title matching requested format
+    title_text = f"{fname} [{rank_label}]: PSNR={psnr_val:.2f}dB, SSIM={ssim_val:.4f}"
+    fig.suptitle(title_text, fontsize=12)
+
+    # Panel 1: Input
+    axes[0].imshow(input_arr, cmap='gray')
+    axes[0].set_title("Input (noisy LR)", fontsize=10)
+    axes[0].axis('off')
+
+    # Panel 2: Model prediction
+    axes[1].imshow(pred_arr, cmap='gray')
+    axes[1].set_title("Model prediction", fontsize=10)
+    axes[1].axis('off')
+
+    # Panel 3: Ground truth
+    axes[2].imshow(gt_arr, cmap='gray')
+    axes[2].set_title("Ground truth", fontsize=10)
+    axes[2].axis('off')
+
+    plt.tight_layout()
+    plt.savefig(save_path, bbox_inches='tight', dpi=150)
+    plt.close(fig)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--input_dir", type=str, required=True)
-    parser.add_argument("--output_dir", type=str, required=True)
+    parser.add_argument("--input_dir", type=str, required=True, help="Path to NoisyLR folder")
+    parser.add_argument("--gt_dir", type=str, required=True, help="Path to GT folder")
+    parser.add_argument("--output_dir", type=str, required=True, help="Directory to store top/worst plots")
     parser.add_argument("--weights", type=str, default="./checkpoints/best_model.pt")
     parser.add_argument("--base", type=int, default=64)
-    parser.add_argument("--num_samples", type=int, default=None, 
-                        help="Limit inference to first N images.")
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Using device: {device}")
 
     model = load_model(args.weights, args.base, device)
-    os.makedirs(args.output_dir, exist_ok=True)
+    
+    best_dir = os.path.join(args.output_dir, "top_10_best")
+    worst_dir = os.path.join(args.output_dir, "top_10_worst")
+    os.makedirs(best_dir, exist_ok=True)
+    os.makedirs(worst_dir, exist_ok=True)
 
-    input_files = []
-    for ext in ARRAY_EXTENSIONS + IMG_EXTENSIONS:
-        input_files.extend(glob.glob(os.path.join(args.input_dir, f"*{ext}")))
-    input_files = sorted(input_files)
-
+    input_files = sorted(glob.glob(os.path.join(args.input_dir, "*.npy")))
     if not input_files:
-        raise RuntimeError(f"No files found in {args.input_dir}")
+        raise RuntimeError(f"No .npy files found in {args.input_dir}")
 
-    # Limit to N files if --num_samples is passed
-    if args.num_samples is not None:
-        input_files = input_files[:args.num_samples]
+    print(f"Evaluating {len(input_files)} total images...")
+    results = []
 
-    print(f"Generating side-by-side PNGs for {len(input_files)} images...")
+    for i, in_path in enumerate(input_files, 1):
+        fname = os.path.basename(in_path)
+        gt_path = os.path.join(args.gt_dir, fname)
 
-    for i, path in enumerate(input_files, 1):
-        input_arr_up, restored_arr = restore_image(model, path, device)
+        if not os.path.exists(gt_path):
+            continue
 
-        # Output format: output_1.png, output_2.png, ...
-        out_filename = f"output_{i}.png"
-        out_path = os.path.join(args.output_dir, out_filename)
-        
-        save_side_by_side_png(input_arr_up, restored_arr, out_path)
-        print(f"  [{i}/{len(input_files)}] Saved side-by-side: {out_path}")
+        # Run inference and load ground truth
+        input_arr, pred_arr = restore_image(model, in_path, device)
+        gt_arr = load_array(gt_path).squeeze(0).numpy().astype(np.float32)
+        gt_arr = np.clip(gt_arr, 0.0, 1.0)
 
-    print(f"\nCompleted! Outputs saved to: {args.output_dir}")
+        # Calculate PSNR & SSIM
+        data_range = 1.0
+        p_val = psnr(gt_arr, pred_arr, data_range=data_range)
+        s_val = ssim(gt_arr, pred_arr, data_range=data_range)
+
+        results.append({
+            'fname': fname,
+            'input_arr': input_arr,
+            'pred_arr': pred_arr,
+            'gt_arr': gt_arr,
+            'psnr': p_val,
+            'ssim': s_val
+        })
+
+        if i % 100 == 0 or i == len(input_files):
+            print(f"Processed [{i}/{len(input_files)}] images...")
+
+    # Sort results by PSNR score
+    results = sorted(results, key=lambda x: x['psnr'], reverse=True)
+
+    # Save Top 10 Best Cases
+    print("\nSaving Top 10 Best Cases...")
+    for idx, item in enumerate(results[:10], 1):
+        save_path = os.path.join(best_dir, f"best_{idx:02d}_{item['fname'].replace('.npy', '.png')}")
+        save_three_panel_figure(
+            item['input_arr'], item['pred_arr'], item['gt_arr'],
+            item['fname'], item['psnr'], item['ssim'],
+            f"BEST #{idx}", save_path
+        )
+
+    # Save Top 10 Worst Cases
+    print("Saving Top 10 Worst Cases...")
+    for idx, item in enumerate(results[-10:], 1):
+        save_path = os.path.join(worst_dir, f"worst_{idx:02d}_{item['fname'].replace('.npy', '.png')}")
+        save_three_panel_figure(
+            item['input_arr'], item['pred_arr'], item['gt_arr'],
+            item['fname'], item['psnr'], item['ssim'],
+            f"WORST #{idx}", save_path
+        )
+
+    print(f"\nEvaluation complete! Saved 20 total plots to {args.output_dir}")
 
 
 if __name__ == "__main__":
