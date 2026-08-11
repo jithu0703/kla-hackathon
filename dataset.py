@@ -1,29 +1,24 @@
 """
 Paired dataset loader: (degraded image, ground-truth image).
 
-*** IMPORTANT -- READ BEFORE RUNNING ***
-I have not been able to inspect KLA's actual dataset folder structure
-(the Google Drive link requires manual download). This loader assumes
-one of two common layouts and auto-detects which one is present:
+Confirmed KLA dataset layout (train split):
 
-  Layout A (paired folders):
-      data/
-        degraded/    0001.png  0002.png  ...
-        ground_truth/0001.png  0002.png  ...
-      -> matched by identical filename across the two folders.
+    train/
+      GT/         001314.npy  002909.npy  ...   (3200 files)
+      NoisyLR/    001314.npy  002909.npy  ...   (3200 files, same filenames)
 
-  Layout B (single folder, suffix-based naming):
-      data/
-        0001_degraded.png   0001_gt.png
-        0002_degraded.png   0002_gt.png
-      -> matched by stripping the suffix and pairing by shared prefix.
+Files are .npy arrays, not standard images -- loaded with np.load(), not PIL.
+Pairing is by identical filename across the two folders.
 
-Once you download the real dataset, open one folder and check which
-pattern it matches (or tell me the exact structure and I'll adjust this
-file in under a minute -- it's the only file likely to need a tweak).
+Value range / dtype of the .npy arrays is auto-detected per-array (see
+_load_array below): uint8 -> /255, uint16 -> /65535, float already <=1.5 max
+-> used as-is, float with a larger range -> min-max normalized. If your
+actual arrays don't fit one of these cases, tell me the dtype/min/max from
+running the diagnostic block at the bottom of this file and I'll adjust.
 
-Everything downstream (model, losses, training loop) is independent of
-this and will not need to change.
+Falls back to legacy image-file layouts (PNG/JPG in degraded/ground_truth
+or suffix-named files) if no GT/NoisyLR folders are found, so this also
+still works if you test with older sample data.
 """
 import os
 import glob
@@ -37,33 +32,43 @@ from PIL import Image
 
 
 IMG_EXTENSIONS = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
+ARRAY_EXTENSIONS = (".npy",)
 
 
-def _list_images(folder):
+def _list_files(folder, extensions):
     files = []
-    for ext in IMG_EXTENSIONS:
+    for ext in extensions:
         files.extend(glob.glob(os.path.join(folder, f"*{ext}")))
     return sorted(files)
 
 
 def _discover_pairs(root):
     root = Path(root)
+
+    # Primary: confirmed KLA layout -- GT/ + NoisyLR/, .npy files
+    gt_dir = root / "GT"
+    noisy_dir = root / "NoisyLR"
+    if gt_dir.is_dir() and noisy_dir.is_dir():
+        gt_files = {Path(f).stem: f for f in _list_files(str(gt_dir), ARRAY_EXTENSIONS)}
+        noisy_files = {Path(f).stem: f for f in _list_files(str(noisy_dir), ARRAY_EXTENSIONS)}
+        common = sorted(set(gt_files) & set(noisy_files))
+        pairs = [(noisy_files[k], gt_files[k]) for k in common]
+        if pairs:
+            return pairs
+
+    # Fallback A: paired image folders (degraded/ + ground_truth/)
     degraded_dir = root / "degraded"
-    gt_dir = root / "ground_truth"
-
-    pairs = []
-
-    if degraded_dir.is_dir() and gt_dir.is_dir():
-        # Layout A
-        deg_files = {Path(f).stem: f for f in _list_images(str(degraded_dir))}
-        gt_files = {Path(f).stem: f for f in _list_images(str(gt_dir))}
+    gt_dir2 = root / "ground_truth"
+    if degraded_dir.is_dir() and gt_dir2.is_dir():
+        deg_files = {Path(f).stem: f for f in _list_files(str(degraded_dir), IMG_EXTENSIONS)}
+        gt_files = {Path(f).stem: f for f in _list_files(str(gt_dir2), IMG_EXTENSIONS)}
         common = sorted(set(deg_files) & set(gt_files))
         pairs = [(deg_files[k], gt_files[k]) for k in common]
         if pairs:
             return pairs
 
-    # Layout B: single folder, suffix-based naming
-    all_files = _list_images(str(root))
+    # Fallback B: single folder, suffix-based image naming
+    all_files = _list_files(str(root), IMG_EXTENSIONS)
     deg_candidates = {}
     gt_candidates = {}
     for f in all_files:
@@ -76,8 +81,7 @@ def _discover_pairs(root):
             gt_candidates[key] = f
 
     common = sorted(set(deg_candidates) & set(gt_candidates))
-    pairs = [(deg_candidates[k], gt_candidates[k]) for k in common]
-    return pairs
+    return [(deg_candidates[k], gt_candidates[k]) for k in common]
 
 
 class RestorationDataset(Dataset):
@@ -97,9 +101,44 @@ class RestorationDataset(Dataset):
         return len(self.pairs)
 
     def _load_gray(self, path):
+        if str(path).endswith(".npy"):
+            return self._load_array(path)
         img = Image.open(path).convert("L")
         arr = np.array(img, dtype=np.float32) / 255.0
         return torch.from_numpy(arr).unsqueeze(0)  # (1, H, W)
+
+    @staticmethod
+    def _load_array(path):
+        """
+        Loads a .npy array and normalizes to [0, 1] float32.
+        Handles common dtype/range cases defensively since the exact
+        format wasn't confirmed ahead of time:
+          - uint8            -> divide by 255
+          - uint16           -> divide by 65535
+          - float, max<=1.5  -> assume already in [0,1], used as-is
+          - float, larger    -> min-max normalized to [0,1]
+        Squeezes any singleton channel dim so shape is always (H, W)
+        before being unsqueezed to (1, H, W).
+        """
+        arr = np.load(path)
+        arr = np.squeeze(arr)  # drop (H,W,1) or (1,H,W) style singleton dims
+
+        if arr.dtype == np.uint8:
+            arr = arr.astype(np.float32) / 255.0
+        elif arr.dtype == np.uint16:
+            arr = arr.astype(np.float32) / 65535.0
+        else:
+            arr = arr.astype(np.float32)
+            amax = float(arr.max()) if arr.size > 0 else 1.0
+            amin = float(arr.min()) if arr.size > 0 else 0.0
+            if amax > 1.5:  # not already normalized
+                if amax > amin:
+                    arr = (arr - amin) / (amax - amin)
+                else:
+                    arr = np.zeros_like(arr)
+
+        arr = np.clip(arr, 0.0, 1.0)
+        return torch.from_numpy(arr).float().unsqueeze(0)  # (1, H, W)
 
     def __getitem__(self, idx):
         deg_path, gt_path = self.pairs[idx]
@@ -157,7 +196,20 @@ if __name__ == "__main__":
     try:
         ds = RestorationDataset(root, patch_size=128)
         print(f"Found {len(ds)} pairs.")
+
+        # Raw diagnostic on the first pair's .npy files, before any
+        # normalization -- confirms the dtype/shape/range assumptions
+        # made in _load_array actually hold for this dataset.
+        deg_path, gt_path = ds.pairs[0]
+        for name, path in [("NoisyLR", deg_path), ("GT", gt_path)]:
+            if str(path).endswith(".npy"):
+                raw = np.load(path)
+                print(f"{name} raw: shape={raw.shape}, dtype={raw.dtype}, "
+                      f"min={raw.min():.4f}, max={raw.max():.4f}")
+
         deg, gt = ds[0]
-        print(f"Sample shapes -- degraded (upsampled): {deg.shape}, gt: {gt.shape}")
+        print(f"After loading+normalizing -- degraded (upsampled): {deg.shape} "
+              f"[min={deg.min():.3f}, max={deg.max():.3f}], "
+              f"gt: {gt.shape} [min={gt.min():.3f}, max={gt.max():.3f}]")
     except RuntimeError as e:
         print(e)
