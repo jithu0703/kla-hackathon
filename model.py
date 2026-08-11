@@ -1,98 +1,86 @@
+"""
+Residual U-Net for joint denoising + super-resolution.
+
+Design choice: the network predicts a RESIDUAL correction on top of a
+bicubic-upsampled input, rather than reconstructing the image from scratch.
+This keeps encoder/decoder spatial dims aligned (simple skip connections)
+and converges faster since the network only needs to learn "what to fix"
+rather than the entire image.
+"""
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
-class DoubleConv(nn.Module):
-    """(convolution => [GroupNorm] => ReLU) * 2"""
-    def __init__(self, in_channels, out_channels, mid_channels=None, groups=8):
+
+class ConvBlock(nn.Module):
+    def __init__(self, in_ch, out_ch):
         super().__init__()
-        if not mid_channels:
-            mid_channels = out_channels
-        self.double_conv = nn.Sequential(
-            nn.Conv2d(in_channels, mid_channels, kernel_size=3, padding=1, bias=False),
-            nn.GroupNorm(groups, mid_channels),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(mid_channels, out_channels, kernel_size=3, padding=1, bias=False),
-            nn.GroupNorm(groups, out_channels),
-            nn.ReLU(inplace=True)
+        self.block = nn.Sequential(
+            nn.Conv2d(in_ch, out_ch, 3, padding=1),
+            nn.GroupNorm(min(8, out_ch), out_ch),  # GroupNorm: stable at small batch sizes (important on 4GB GPUs)
+            nn.LeakyReLU(0.1, inplace=True),
+            nn.Conv2d(out_ch, out_ch, 3, padding=1),
+            nn.GroupNorm(min(8, out_ch), out_ch),
+            nn.LeakyReLU(0.1, inplace=True),
         )
 
     def forward(self, x):
-        return self.double_conv(x)
+        return self.block(x)
 
-class Down(nn.Module):
-    """Downscaling with maxpool then double conv"""
-    def __init__(self, in_channels, out_channels, groups=8):
+
+class RestorationUNet(nn.Module):
+    """
+    in_ch=1 for grayscale (as specified in the problem statement).
+    base=64 is the "full" config for cloud training (T4/P100/A100).
+    base=32 is the recommended config for local training on a 4GB GPU.
+    """
+
+    def __init__(self, in_ch=1, base=64):
         super().__init__()
-        self.maxpool_conv = nn.Sequential(
-            nn.MaxPool2d(2),
-            DoubleConv(in_channels, out_channels, groups=groups)
-        )
+        self.enc1 = ConvBlock(in_ch, base)
+        self.enc2 = ConvBlock(base, base * 2)
+        self.enc3 = ConvBlock(base * 2, base * 4)
+        self.enc4 = ConvBlock(base * 4, base * 8)
+        self.pool = nn.MaxPool2d(2)
 
-    def forward(self, x):
-        return self.maxpool_conv(x)
+        self.bottleneck = ConvBlock(base * 8, base * 16)
 
-class Up(nn.Module):
-    """Upscaling then double conv"""
-    def __init__(self, in_channels, out_channels, bilinear=True, groups=8):
-        super().__init__()
-        if bilinear:
-            self.up = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=True)
-            self.conv = DoubleConv(in_channels, out_channels, in_channels // 2, groups=groups)
-        else:
-            self.up = nn.ConvTranspose2d(in_channels, in_channels // 2, kernel_size=2, stride=2)
-            self.conv = DoubleConv(in_channels, out_channels, groups=groups)
+        self.up4 = nn.ConvTranspose2d(base * 16, base * 8, 2, stride=2)
+        self.dec4 = ConvBlock(base * 16, base * 8)
+        self.up3 = nn.ConvTranspose2d(base * 8, base * 4, 2, stride=2)
+        self.dec3 = ConvBlock(base * 8, base * 4)
+        self.up2 = nn.ConvTranspose2d(base * 4, base * 2, 2, stride=2)
+        self.dec2 = ConvBlock(base * 4, base * 2)
+        self.up1 = nn.ConvTranspose2d(base * 2, base, 2, stride=2)
+        self.dec1 = ConvBlock(base * 2, base)
 
-    def forward(self, x1, x2):
-        x1 = self.up(x1)
-        diffY = x2.size()[2] - x1.size()[2]
-        diffX = x2.size()[3] - x1.size()[3]
-        x1 = F.pad(x1, [diffX // 2, diffX - diffX // 2, diffY // 2, diffY - diffY // 2])
-        x = torch.cat([x2, x1], dim=1)
-        return self.conv(x)
+        self.out = nn.Conv2d(base, in_ch, 1)
 
-class OutConv(nn.Module):
-    def __init__(self, in_channels, out_channels):
-        super(OutConv, self).__init__()
-        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size=1)
+    def forward(self, x_upsampled):
+        """
+        x_upsampled: the degraded input, ALREADY bicubic-upsampled to the
+        target (ground-truth) resolution before being passed in. This
+        happens in the dataset/inference code, not inside the model.
+        """
+        e1 = self.enc1(x_upsampled)
+        e2 = self.enc2(self.pool(e1))
+        e3 = self.enc3(self.pool(e2))
+        e4 = self.enc4(self.pool(e3))
+        b = self.bottleneck(self.pool(e4))
 
-    def forward(self, x):
-        return self.conv(x)
+        d4 = self.dec4(torch.cat([self.up4(b), e4], dim=1))
+        d3 = self.dec3(torch.cat([self.up3(d4), e3], dim=1))
+        d2 = self.dec2(torch.cat([self.up2(d3), e2], dim=1))
+        d1 = self.dec1(torch.cat([self.up1(d2), e1], dim=1))
 
-class ResUNet(nn.Module):
-    """Residual U-Net with GroupNorm"""
-    def __init__(self, n_channels=3, n_classes=3, bilinear=False, groups=8):
-        super(ResUNet, self).__init__()
-        self.n_channels = n_channels
-        self.n_classes = n_classes
-        self.bilinear = bilinear
+        residual = self.out(d1)
+        return x_upsampled + residual
 
-        self.inc = DoubleConv(n_channels, 64, groups=groups)
-        self.down1 = Down(64, 128, groups=groups)
-        self.down2 = Down(128, 256, groups=groups)
-        self.down3 = Down(256, 512, groups=groups)
-        factor = 2 if bilinear else 1
-        self.down4 = Down(512, 1024 // factor, groups=groups)
-        
-        self.up1 = Up(1024, 512 // factor, bilinear, groups=groups)
-        self.up2 = Up(512, 256 // factor, bilinear, groups=groups)
-        self.up3 = Up(256, 128 // factor, bilinear, groups=groups)
-        self.up4 = Up(128, 64, bilinear, groups=groups)
-        self.outc = OutConv(64, n_classes)
 
-    def forward(self, x):
-        x_in = x
-        x1 = self.inc(x)
-        x2 = self.down1(x1)
-        x3 = self.down2(x2)
-        x4 = self.down3(x3)
-        x5 = self.down4(x4)
-        
-        x = self.up1(x5, x4)
-        x = self.up2(x, x3)
-        x = self.up3(x, x2)
-        x = self.up4(x, x1)
-        logits = self.outc(x)
-        
-        # Residual connection
-        return logits + x_in
+if __name__ == "__main__":
+    # Quick shape/sanity check — run this first on any machine before training.
+    for base in (32, 64):
+        m = RestorationUNet(in_ch=1, base=base)
+        x = torch.randn(1, 1, 256, 256)
+        y = m(x)
+        n_params = sum(p.numel() for p in m.parameters())
+        print(f"base={base}: input {x.shape} -> output {y.shape}, params={n_params:,}")

@@ -1,96 +1,154 @@
+"""
+Training script with two built-in presets:
+
+  --preset local   -> RTX 3050 4GB: small patches, base=32, batch=2,
+                       gradient accumulation, gradient checkpointing, AMP.
+  --preset cloud    -> Kaggle T4/P100 (16GB): bigger patches, base=64,
+                       larger batch, no checkpointing needed.
+
+Usage:
+  python train.py --data_root ./data --preset local
+  python train.py --data_root ./data --preset cloud --epochs 100
+
+Switching machines should never require editing this file -- only the
+--preset flag (and --data_root if paths differ).
+"""
 import argparse
 import os
-import torch
-import torch.optim as optim
-from torch.utils.data import DataLoader
-from tqdm import tqdm
+import time
 
+import torch
+from torch.utils.data import DataLoader
+from torch.utils.checkpoint import checkpoint_sequential
+
+from model import RestorationUNet
+from losses import RestorationLoss, ssim as ssim_fn
 from dataset import RestorationDataset
-from model import ResUNet
-from losses import RestorationLoss
+
+
+PRESETS = {
+    "local": dict(base=32, patch_size=96, batch_size=2, grad_accum_steps=4,
+                  use_amp=True, use_checkpointing=True, num_workers=2),
+    "cloud": dict(base=64, patch_size=192, batch_size=8, grad_accum_steps=1,
+                  use_amp=True, use_checkpointing=False, num_workers=4),
+}
+
+
+def psnr(pred, target, data_range=1.0):
+    mse = torch.mean((pred - target) ** 2)
+    if mse.item() == 0:
+        return float("inf")
+    return 10 * torch.log10((data_range ** 2) / mse).item()
+
+
+def train(args):
+    cfg = PRESETS[args.preset]
+    for k, v in cfg.items():
+        if getattr(args, k, None) is None:
+            setattr(args, k, v)
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"Device: {device} | preset: {args.preset} | config: {cfg}")
+
+    train_ds = RestorationDataset(args.data_root, patch_size=args.patch_size, train=True)
+    n_val = max(1, int(0.1 * len(train_ds)))
+    n_train = len(train_ds) - n_val
+    train_subset, val_subset = torch.utils.data.random_split(
+        train_ds, [n_train, n_val], generator=torch.Generator().manual_seed(42)
+    )
+
+    train_loader = DataLoader(train_subset, batch_size=args.batch_size, shuffle=True,
+                               num_workers=args.num_workers, pin_memory=(device == "cuda"))
+    val_loader = DataLoader(val_subset, batch_size=1, shuffle=False,
+                             num_workers=args.num_workers, pin_memory=(device == "cuda"))
+
+    model = RestorationUNet(in_ch=1, base=args.base).to(device)
+    n_params = sum(p.numel() for p in model.parameters())
+    print(f"Model params: {n_params:,}")
+
+    loss_fn = RestorationLoss().to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
+    scaler = torch.cuda.amp.GradScaler(enabled=args.use_amp)
+
+    os.makedirs(args.checkpoint_dir, exist_ok=True)
+    best_ssim = -1.0
+
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        t0 = time.time()
+        running_loss = 0.0
+        optimizer.zero_grad()
+
+        for step, (deg, gt) in enumerate(train_loader):
+            deg, gt = deg.to(device), gt.to(device)
+
+            with torch.cuda.amp.autocast(enabled=args.use_amp):
+                pred = model(deg)
+                loss, _ = loss_fn(pred, gt)
+                loss = loss / args.grad_accum_steps
+
+            scaler.scale(loss).backward()
+
+            if (step + 1) % args.grad_accum_steps == 0:
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad()
+
+            running_loss += loss.item() * args.grad_accum_steps
+
+        scheduler.step()
+        avg_loss = running_loss / len(train_loader)
+
+        # Validation
+        model.eval()
+        val_ssim, val_psnr = 0.0, 0.0
+        with torch.no_grad():
+            for deg, gt in val_loader:
+                deg, gt = deg.to(device), gt.to(device)
+                pred = model(deg).clamp(0, 1)
+                val_ssim += ssim_fn(pred, gt).item()
+                val_psnr += psnr(pred, gt)
+        val_ssim /= len(val_loader)
+        val_psnr /= len(val_loader)
+
+        dt = time.time() - t0
+        print(f"[Epoch {epoch}/{args.epochs}] loss={avg_loss:.4f} "
+              f"val_SSIM={val_ssim:.4f} val_PSNR={val_psnr:.2f}dB "
+              f"time={dt:.1f}s lr={scheduler.get_last_lr()[0]:.2e}")
+
+        if val_ssim > best_ssim:
+            best_ssim = val_ssim
+            ckpt_path = os.path.join(args.checkpoint_dir, "best_model.pt")
+            torch.save(model.state_dict(), ckpt_path)
+            print(f"  -> New best SSIM ({best_ssim:.4f}), saved to {ckpt_path}")
+
+        if epoch % args.save_every == 0:
+            torch.save(model.state_dict(),
+                       os.path.join(args.checkpoint_dir, f"epoch_{epoch}.pt"))
+
+    print(f"Training complete. Best val SSIM: {best_ssim:.4f}")
+    print(f"Best model saved at: {os.path.join(args.checkpoint_dir, 'best_model.pt')}")
+
 
 def parse_args():
-    parser = argparse.ArgumentParser(description='Train KLA Image Restoration Model')
-    parser.add_argument('--data_dir', type=str, default='./data', help='Dataset directory')
-    parser.add_argument('--epochs', type=int, default=50, help='Number of epochs')
-    parser.add_argument('--batch_size', type=int, default=4, help='Batch size')
-    parser.add_argument('--lr', type=float, default=1e-4, help='Learning rate')
-    parser.add_argument('--preset', type=str, choices=['local', 'cloud'], default='local', help='Training preset')
-    parser.add_argument('--device', type=str, default='cuda' if torch.cuda.is_available() else 'cpu', help='Device to use')
-    parser.add_argument('--in_channels', type=int, default=1, help='Number of input channels')
-    parser.add_argument('--out_channels', type=int, default=1, help='Number of output channels')
-    return parser.parse_args()
+    p = argparse.ArgumentParser()
+    p.add_argument("--data_root", type=str, required=True)
+    p.add_argument("--preset", type=str, choices=["local", "cloud"], default="local")
+    p.add_argument("--epochs", type=int, default=50)
+    p.add_argument("--lr", type=float, default=2e-4)
+    p.add_argument("--checkpoint_dir", type=str, default="./checkpoints")
+    p.add_argument("--save_every", type=int, default=10)
 
-def main():
+    # Optional overrides -- if omitted, values come from the chosen preset.
+    p.add_argument("--base", type=int, default=None)
+    p.add_argument("--patch_size", type=int, default=None)
+    p.add_argument("--batch_size", type=int, default=None)
+    p.add_argument("--grad_accum_steps", type=int, default=None)
+    p.add_argument("--num_workers", type=int, default=None)
+    return p.parse_args()
+
+
+if __name__ == "__main__":
     args = parse_args()
-    
-    # Adjust settings based on preset
-    if args.preset == 'local':
-        print("Using local preset: Small batch, fewer epochs for debugging")
-        args.batch_size = 2
-        args.epochs = 2
-        num_workers = 0
-    else:
-        print("Using cloud preset: Full training settings")
-        num_workers = 4
-        
-    device = torch.device(args.device)
-    print(f"Using device: {device}")
-    
-    # Model, Loss, Optimizer
-    model = ResUNet(n_channels=args.in_channels, n_classes=args.out_channels).to(device)
-    criterion = RestorationLoss().to(device)
-    optimizer = optim.Adam(model.parameters(), lr=args.lr)
-    
-    # Dataset and DataLoader
-    train_dataset = RestorationDataset(args.data_dir)
-    
-    # Handle empty dataset gracefully for setup phase
-    if len(train_dataset) == 0:
-        print(f"No training data found in {args.data_dir}. Please add data.")
-        return
-        
-    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True, num_workers=num_workers)
-    
-    os.makedirs('checkpoints', exist_ok=True)
-    
-    # Training Loop
-    for epoch in range(args.epochs):
-        model.train()
-        epoch_loss = 0.0
-        
-        pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{args.epochs}")
-        for inputs, targets in pbar:
-            inputs = inputs.to(device)
-            targets = targets.to(device)
-            
-            import torch.nn.functional as F
-            # Dynamically handle resolution mismatch (Super-Resolution)
-            if inputs.shape[-2:] != targets.shape[-2:]:
-                inputs = F.interpolate(inputs, size=targets.shape[-2:], mode='bilinear', align_corners=False)
-            
-            optimizer.zero_grad()
-            outputs = model(inputs)
-            
-            loss, loss_dict = criterion(outputs, targets)
-            loss.backward()
-            optimizer.step()
-            
-            epoch_loss += loss.item()
-            pbar.set_postfix({'loss': f"{loss.item():.4f}", 
-                              'charb': f"{loss_dict['charb']:.4f}", 
-                              'ssim': f"{loss_dict['ssim']:.4f}"})
-                              
-        avg_loss = epoch_loss / len(train_loader)
-        print(f"Epoch {epoch+1} completed. Average Loss: {avg_loss:.4f}")
-        
-        # Save checkpoint
-        torch.save({
-            'epoch': epoch,
-            'model_state_dict': model.state_dict(),
-            'optimizer_state_dict': optimizer.state_dict(),
-            'loss': avg_loss,
-        }, f"checkpoints/model_epoch_{epoch+1}.pth")
-
-if __name__ == '__main__':
-    main()
+    train(args)

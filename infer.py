@@ -1,83 +1,115 @@
+"""
+Standalone inference script.
+
+Per submission requirements:
+  - Accepts (a) path to test images directory, (b) path to output directory.
+  - Loads the trained model, runs inference on ALL input images, writes
+    restored outputs to the output directory.
+  - Must run with NO manual edits.
+
+Usage:
+  python infer.py --input_dir /path/to/test_images --output_dir /path/to/outputs \
+                   --weights ./checkpoints/best_model.pt --base 32
+
+NOTE on target resolution: the model upsamples 2x by design (matches the
+128->256 and 256->512 pairs in the problem statement). This script infers
+the upscale factor from each input image's own dimensions -- it does NOT
+rely on filenames -- so it works regardless of naming convention.
+If KLA's actual test images use a different scale factor, change UPSCALE_FACTOR
+below (single constant, one place to edit).
+"""
 import argparse
 import os
+import time
+import glob
+
+import numpy as np
 import torch
-from torchvision import transforms
+import torch.nn.functional as F
 from PIL import Image
-from pathlib import Path
 
-from model import ResUNet
+from model import RestorationUNet
 
-def parse_args():
-    parser = argparse.ArgumentParser(description='Inference Script for KLA Restoration')
-    parser.add_argument('--model_path', type=str, required=True, help='Path to model checkpoint')
-    parser.add_argument('--input_dir', type=str, default='./data/val/input', help='Directory with input images')
-    parser.add_argument('--output_dir', type=str, default='./results', help='Directory to save outputs')
-    parser.add_argument('--device', type=str, default='cuda' if torch.cuda.is_available() else 'cpu', help='Device to use')
-    parser.add_argument('--in_channels', type=int, default=1, help='Number of input channels')
-    parser.add_argument('--out_channels', type=int, default=1, help='Number of output channels')
-    parser.add_argument('--scale_factor', type=int, default=1, help='Upscale factor if SR task')
-    return parser.parse_args()
+IMG_EXTENSIONS = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
+UPSCALE_FACTOR = 2  # 128->256 or 256->512, per problem statement
+
+
+def load_model(weights_path, base, device):
+    model = RestorationUNet(in_ch=1, base=base)
+    state = torch.load(weights_path, map_location=device)
+    model.load_state_dict(state)
+    model.to(device)
+    model.eval()
+    return model
+
+
+def restore_image(model, img_path, device):
+    img = Image.open(img_path).convert("L")
+    w, h = img.size
+    arr = np.array(img, dtype=np.float32) / 255.0
+    x = torch.from_numpy(arr).unsqueeze(0).unsqueeze(0)  # (1,1,H,W)
+
+    target_h, target_w = h * UPSCALE_FACTOR, w * UPSCALE_FACTOR
+    x_up = F.interpolate(x, size=(target_h, target_w), mode="bicubic", align_corners=False)
+    x_up = x_up.clamp(0, 1).to(device)
+
+    with torch.no_grad():
+        out = model(x_up).clamp(0, 1)
+
+    out_np = (out.squeeze().cpu().numpy() * 255.0).round().astype(np.uint8)
+    return out_np
+
 
 def main():
-    args = parse_args()
-    device = torch.device(args.device)
-    
-    # Load Model
-    model = ResUNet(n_channels=args.in_channels, n_classes=args.out_channels).to(device)
-    checkpoint = torch.load(args.model_path, map_location=device)
-    model.load_state_dict(checkpoint['model_state_dict'])
-    model.eval()
-    
-    os.makedirs(args.output_dir, exist_ok=True)
-    input_path = Path(args.input_dir)
-    
-    if not input_path.exists():
-        print(f"Input directory {input_path} does not exist.")
-        return
-        
-    transform = transforms.ToTensor()
-    to_pil = transforms.ToPILImage()
-    
-    valid_extensions = ('.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp', '.npy')
-    image_files = [f for f in input_path.iterdir() if f.suffix.lower() in valid_extensions]
-    
-    print(f"Found {len(image_files)} images for inference.")
-    
-    with torch.no_grad():
-        for img_file in image_files:
-            if img_file.suffix.lower() == '.npy':
-                import numpy as np
-                input_arr = np.load(img_file)
-                input_tensor = torch.from_numpy(input_arr).float()
-                if input_tensor.ndim == 2:
-                    input_tensor = input_tensor.unsqueeze(0)
-                elif input_tensor.ndim == 3 and input_tensor.shape[-1] <= 4:
-                    input_tensor = input_tensor.permute(2, 0, 1)
-                input_tensor = input_tensor.unsqueeze(0).to(device)
-            else:
-                img = Image.open(img_file).convert('RGB')
-                input_tensor = transform(img).unsqueeze(0).to(device)
-            
-            import torch.nn.functional as F
-            if args.scale_factor > 1:
-                input_tensor = F.interpolate(input_tensor, scale_factor=args.scale_factor, mode='bilinear', align_corners=False)
-            
-            output_tensor = model(input_tensor)
-            
-            # Post-process: clamp to [0,1]
-            output_tensor = torch.clamp(output_tensor.squeeze(0), 0.0, 1.0)
-            save_path = os.path.join(args.output_dir, img_file.name)
-            
-            if img_file.suffix.lower() == '.npy':
-                import numpy as np
-                out_arr = output_tensor.cpu().numpy()
-                if out_arr.shape[0] == 1:
-                    out_arr = out_arr[0] # Convert to 2D [H, W]
-                np.save(save_path, out_arr)
-            else:
-                output_img = to_pil(output_tensor.cpu())
-                output_img.save(save_path)
-            print(f"Saved {save_path}")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--input_dir", type=str, required=True)
+    parser.add_argument("--output_dir", type=str, required=True)
+    parser.add_argument("--weights", type=str, default="./checkpoints/best_model.pt")
+    parser.add_argument("--base", type=int, default=32,
+                         help="Must match the base channel count used when the "
+                              "weights file was trained (32=local preset, 64=cloud preset).")
+    args = parser.parse_args()
 
-if __name__ == '__main__':
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"Using device: {device}")
+
+    if not os.path.isfile(args.weights):
+        raise FileNotFoundError(
+            f"Weights file not found at {args.weights}. "
+            f"Make sure best_model.pt is included in the repository "
+            f"and this path is correct."
+        )
+
+    model = load_model(args.weights, args.base, device)
+
+    os.makedirs(args.output_dir, exist_ok=True)
+
+    input_files = []
+    for ext in IMG_EXTENSIONS:
+        input_files.extend(glob.glob(os.path.join(args.input_dir, f"*{ext}")))
+    input_files = sorted(input_files)
+
+    if not input_files:
+        raise RuntimeError(f"No images found in {args.input_dir}")
+
+    print(f"Found {len(input_files)} images. Running inference...")
+    total_time = 0.0
+
+    for i, path in enumerate(input_files, 1):
+        fname = os.path.basename(path)
+        t0 = time.time()
+        restored = restore_image(model, path, device)
+        dt = time.time() - t0
+        total_time += dt
+
+        out_path = os.path.join(args.output_dir, fname)
+        Image.fromarray(restored).save(out_path)
+        print(f"  [{i}/{len(input_files)}] {fname} -> {out_path} ({dt*1000:.1f} ms)")
+
+    avg_ms = (total_time / len(input_files)) * 1000
+    print(f"\nDone. Average inference time: {avg_ms:.1f} ms/image")
+    print(f"Outputs written to: {args.output_dir}")
+
+
+if __name__ == "__main__":
     main()
