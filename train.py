@@ -69,7 +69,7 @@ def train(args):
     loss_fn = RestorationLoss().to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
-    scaler = torch.amp.GradScaler('cuda', enabled=args.use_amp)
+    scaler = torch.amp.GradScaler(device, enabled=args.use_amp)
 
     os.makedirs(args.checkpoint_dir, exist_ok=True)
     best_ssim = -1.0
@@ -108,7 +108,7 @@ def train(args):
         for step, (deg, gt) in enumerate(train_loader):
             deg, gt = deg.to(device), gt.to(device)
 
-            with torch.amp.autocast('cuda', enabled=args.use_amp):
+            with torch.amp.autocast(device, enabled=args.use_amp):
                 pred = model(deg)
                 loss, _ = loss_fn(pred, gt)
 
