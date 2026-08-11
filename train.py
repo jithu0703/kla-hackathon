@@ -73,8 +73,33 @@ def train(args):
 
     os.makedirs(args.checkpoint_dir, exist_ok=True)
     best_ssim = -1.0
+    start_epoch = 1
 
-    for epoch in range(1, args.epochs + 1):
+    if args.resume:
+        if not os.path.isfile(args.resume):
+            raise FileNotFoundError(f"--resume checkpoint not found: {args.resume}")
+        print(f"Resuming from {args.resume}")
+        ckpt = torch.load(args.resume, map_location=device)
+        if "model" in ckpt:
+            # Full training-state checkpoint (saved as last_full_state.pt below)
+            model.load_state_dict(ckpt["model"])
+            optimizer.load_state_dict(ckpt["optimizer"])
+            scheduler.load_state_dict(ckpt["scheduler"])
+            scaler.load_state_dict(ckpt["scaler"])
+            best_ssim = ckpt.get("best_ssim", -1.0)
+            start_epoch = ckpt.get("epoch", 0) + 1
+            print(f"  Resumed at epoch {start_epoch}, best_ssim so far: {best_ssim:.4f}")
+        else:
+            # Plain weights-only checkpoint (e.g. best_model.pt) -- model
+            # weights only, optimizer/scheduler restart fresh. Use this if
+            # you don't have a last_full_state.pt (e.g. the run crashed
+            # before this feature existed).
+            model.load_state_dict(ckpt)
+            print("  Loaded model weights only (no optimizer/scheduler state "
+                  "found in this checkpoint) -- training continues with a "
+                  "fresh optimizer and scheduler.")
+
+    for epoch in range(start_epoch, args.epochs + 1):
         model.train()
         t0 = time.time()
         running_loss = 0.0
@@ -86,28 +111,70 @@ def train(args):
             with torch.cuda.amp.autocast(enabled=args.use_amp):
                 pred = model(deg)
                 loss, _ = loss_fn(pred, gt)
-                loss = loss / args.grad_accum_steps
 
-            scaler.scale(loss).backward()
+            # Check BEFORE backward() -- this is the critical ordering fix.
+            # Calling backward() on a non-finite loss injects NaN into the
+            # model's .grad buffers immediately; by the time we checked
+            # loss.item() afterward (the old code), the damage was already
+            # done and an optimizer step could apply it, permanently
+            # corrupting the model's weights (which then makes every future
+            # forward pass NaN forever -- exactly the unbroken chain of
+            # failures this fixes).
+            if not torch.isfinite(loss):
+                print(f"  [warning] non-finite loss at epoch {epoch} step {step}, "
+                      f"skipping batch before backward()")
+                optimizer.zero_grad(set_to_none=True)
+                continue
+
+            loss_scaled = loss / args.grad_accum_steps
+            scaler.scale(loss_scaled).backward()
 
             if (step + 1) % args.grad_accum_steps == 0:
                 # Unscale before clipping so the max-norm is measured on
                 # real gradient magnitudes, not the AMP-scaled ones.
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                scaler.step(optimizer)
-                scaler.update()
-                optimizer.zero_grad()
+                total_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
 
-            loss_value = loss.item() * args.grad_accum_steps
-            if not torch.isfinite(torch.tensor(loss_value)):
-                print(f"  [warning] non-finite loss at epoch {epoch} step {step}, skipping batch")
-                optimizer.zero_grad()
-                continue
-            running_loss += loss_value
+                # Second safety check: if a NaN/Inf gradient slipped through
+                # some other path, clip_grad_norm_'s total_norm itself will
+                # be non-finite (a single bad gradient poisons the norm for
+                # ALL parameters, since it's one combined sqrt-sum-of-squares
+                # -- and then the clip scaling factor derived from it would
+                # corrupt every gradient, not just the bad one). Skip the
+                # step entirely rather than applying a poisoned update.
+                if torch.isfinite(total_norm):
+                    scaler.step(optimizer)
+                else:
+                    print(f"  [warning] non-finite grad norm at epoch {epoch} step {step}, "
+                          f"skipping optimizer step")
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
+
+            running_loss += loss.item()
 
         scheduler.step()
         avg_loss = running_loss / len(train_loader)
+
+        # Extra safety net: verify the model's weights are still finite
+        # before validating/saving. With the ordering fix above this
+        # shouldn't trigger, but if it ever does, roll back to the last
+        # known-good checkpoint instead of validating/saving a broken
+        # model and silently wasting the rest of the run.
+        weights_ok = all(torch.isfinite(p).all() for p in model.parameters())
+        if not weights_ok:
+            print(f"  [ERROR] Model weights became non-finite during epoch {epoch}. "
+                  f"Rolling back to last checkpoint and skipping this epoch's "
+                  f"validation/save.")
+            fallback_path = os.path.join(args.checkpoint_dir, "best_model.pt")
+            if os.path.isfile(fallback_path):
+                model.load_state_dict(torch.load(fallback_path, map_location=device))
+                print(f"  Rolled back to {fallback_path}")
+            else:
+                raise RuntimeError(
+                    "Model weights are non-finite and no checkpoint exists to "
+                    "roll back to. Stop and lower --lr before retrying."
+                )
+            continue
 
         # Validation
         model.eval()
@@ -136,6 +203,18 @@ def train(args):
             torch.save(model.state_dict(),
                        os.path.join(args.checkpoint_dir, f"epoch_{epoch}.pt"))
 
+        # Full resumable state, overwritten every epoch (small + lets you
+        # continue with optimizer/scheduler/scaler state intact via --resume,
+        # rather than restarting those from scratch).
+        torch.save({
+            "epoch": epoch,
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "scaler": scaler.state_dict(),
+            "best_ssim": best_ssim,
+        }, os.path.join(args.checkpoint_dir, "last_full_state.pt"))
+
     print(f"Training complete. Best val SSIM: {best_ssim:.4f}")
     print(f"Best model saved at: {os.path.join(args.checkpoint_dir, 'best_model.pt')}")
 
@@ -148,6 +227,11 @@ def parse_args():
     p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--checkpoint_dir", type=str, default="./checkpoints")
     p.add_argument("--save_every", type=int, default=10)
+    p.add_argument("--resume", type=str, default=None,
+                    help="Path to a checkpoint to resume from. Accepts either "
+                         "last_full_state.pt (restores optimizer/scheduler/scaler "
+                         "too) or a weights-only file like best_model.pt (restarts "
+                         "optimizer/scheduler fresh).")
 
     # Optional overrides -- if omitted, values come from the chosen preset.
     p.add_argument("--base", type=int, default=None)
