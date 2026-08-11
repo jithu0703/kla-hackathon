@@ -38,15 +38,25 @@ def main():
     transform = transforms.ToTensor()
     to_pil = transforms.ToPILImage()
     
-    valid_extensions = ('.png', '.jpg', '.jpeg')
+    valid_extensions = ('.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp', '.npy')
     image_files = [f for f in input_path.iterdir() if f.suffix.lower() in valid_extensions]
     
     print(f"Found {len(image_files)} images for inference.")
     
     with torch.no_grad():
         for img_file in image_files:
-            img = Image.open(img_file).convert('RGB')
-            input_tensor = transform(img).unsqueeze(0).to(device)
+            if img_file.suffix.lower() == '.npy':
+                import numpy as np
+                input_arr = np.load(img_file)
+                input_tensor = torch.from_numpy(input_arr).float()
+                if input_tensor.ndim == 2:
+                    input_tensor = input_tensor.unsqueeze(0)
+                elif input_tensor.ndim == 3 and input_tensor.shape[-1] <= 4:
+                    input_tensor = input_tensor.permute(2, 0, 1)
+                input_tensor = input_tensor.unsqueeze(0).to(device)
+            else:
+                img = Image.open(img_file).convert('RGB')
+                input_tensor = transform(img).unsqueeze(0).to(device)
             
             import torch.nn.functional as F
             if args.scale_factor > 1:
@@ -54,12 +64,19 @@ def main():
             
             output_tensor = model(input_tensor)
             
-            # Post-process: clamp to [0,1] and convert to PIL
+            # Post-process: clamp to [0,1]
             output_tensor = torch.clamp(output_tensor.squeeze(0), 0.0, 1.0)
-            output_img = to_pil(output_tensor.cpu())
-            
             save_path = os.path.join(args.output_dir, img_file.name)
-            output_img.save(save_path)
+            
+            if img_file.suffix.lower() == '.npy':
+                import numpy as np
+                out_arr = output_tensor.cpu().numpy()
+                if out_arr.shape[0] == 1:
+                    out_arr = out_arr[0] # Convert to 2D [H, W]
+                np.save(save_path, out_arr)
+            else:
+                output_img = to_pil(output_tensor.cpu())
+                output_img.save(save_path)
             print(f"Saved {save_path}")
 
 if __name__ == '__main__':
