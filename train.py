@@ -20,6 +20,7 @@ import time
 import torch
 from torch.utils.data import DataLoader
 from torch.utils.checkpoint import checkpoint_sequential
+import lpips
 
 from model import RestorationUNet
 from losses import RestorationLoss, ssim as ssim_fn
@@ -32,6 +33,17 @@ PRESETS = {
     "cloud": dict(base=64, patch_size=192, batch_size=8, grad_accum_steps=1,
                   use_amp=True, use_checkpointing=False, num_workers=4),
 }
+
+
+def unwrap(model):
+    """
+    Returns the underlying model, stripping DataParallel's wrapper if
+    present. ALWAYS use this when saving/loading state_dict -- otherwise
+    checkpoints trained with --multi_gpu get an extra "module." prefix on
+    every key, and infer.py (which never wraps in DataParallel) will fail
+    to load them.
+    """
+    return model.module if hasattr(model, "module") else model
 
 
 def psnr(pred, target, data_range=1.0):
@@ -66,7 +78,27 @@ def train(args):
     n_params = sum(p.numel() for p in model.parameters())
     print(f"Model params: {n_params:,}")
 
+    n_gpus = torch.cuda.device_count()
+    if args.multi_gpu and device == "cuda" and n_gpus > 1:
+        print(f"Using DataParallel across {n_gpus} GPUs. "
+              f"Note: expect ~1.3-1.6x speedup, not {n_gpus}x -- DataParallel "
+              f"has real scatter/gather overhead. Make sure --batch_size is "
+              f"large enough that each GPU still gets a full-sized share "
+              f"(e.g. batch_size=16 for 2 GPUs at the per-GPU batch=8 you'd "
+              f"use on one).")
+        model = torch.nn.DataParallel(model)
+    elif args.multi_gpu:
+        print(f"--multi_gpu requested but only {n_gpus} GPU(s) visible on "
+              f"device={device} -- continuing on a single device.")
+
     loss_fn = RestorationLoss().to(device)
+
+    print("Loading LPIPS metric (AlexNet backbone) for validation logging...")
+    lpips_model = lpips.LPIPS(net='alex').to(device)
+    lpips_model.eval()
+    for p in lpips_model.parameters():
+        p.requires_grad_(False)
+
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
 
     # Short linear LR warmup before cosine annealing. Pairs with the
@@ -96,7 +128,7 @@ def train(args):
         ckpt = torch.load(args.resume, map_location=device)
         if "model" in ckpt:
             # Full training-state checkpoint (saved as last_full_state.pt below)
-            model.load_state_dict(ckpt["model"])
+            unwrap(model).load_state_dict(ckpt["model"])
             optimizer.load_state_dict(ckpt["optimizer"])
             scheduler.load_state_dict(ckpt["scheduler"])
             scaler.load_state_dict(ckpt["scaler"])
@@ -108,7 +140,7 @@ def train(args):
             # weights only, optimizer/scheduler restart fresh. Use this if
             # you don't have a last_full_state.pt (e.g. the run crashed
             # before this feature existed).
-            model.load_state_dict(ckpt)
+            unwrap(model).load_state_dict(ckpt)
             print("  Loaded model weights only (no optimizer/scheduler state "
                   "found in this checkpoint) -- training continues with a "
                   "fresh optimizer and scheduler.")
@@ -186,7 +218,7 @@ def train(args):
                   f"validation/save.")
             fallback_path = os.path.join(args.checkpoint_dir, "best_model.pt")
             if os.path.isfile(fallback_path):
-                model.load_state_dict(torch.load(fallback_path, map_location=device))
+                unwrap(model).load_state_dict(torch.load(fallback_path, map_location=device))
                 print(f"  Rolled back to {fallback_path}")
                 # Also reset optimizer momentum. Without this, AdamW's
                 # exp_avg/exp_avg_sq buffers still reflect the diverged
@@ -214,29 +246,37 @@ def train(args):
 
         # Validation
         model.eval()
-        val_ssim, val_psnr = 0.0, 0.0
+        val_ssim, val_psnr, val_lpips = 0.0, 0.0, 0.0
         with torch.no_grad():
             for deg, gt in val_loader:
                 deg, gt = deg.to(device), gt.to(device)
                 pred = model(deg).clamp(0, 1)
                 val_ssim += ssim_fn(pred, gt).item()
                 val_psnr += psnr(pred, gt)
+                # LPIPS expects 3-channel input; our images are grayscale
+                # (B,1,H,W) in [0,1] -- replicate to 3ch, normalize=True lets
+                # us pass [0,1] directly instead of LPIPS's usual [-1,1].
+                pred_rgb = pred.repeat(1, 3, 1, 1)
+                gt_rgb = gt.repeat(1, 3, 1, 1)
+                val_lpips += lpips_model(pred_rgb, gt_rgb, normalize=True).item()
         val_ssim /= len(val_loader)
         val_psnr /= len(val_loader)
+        val_lpips /= len(val_loader)
 
         dt = time.time() - t0
         print(f"[Epoch {epoch}/{args.epochs}] loss={avg_loss:.4f} "
               f"val_SSIM={val_ssim:.4f} val_PSNR={val_psnr:.2f}dB "
+              f"val_LPIPS={val_lpips:.4f} "
               f"time={dt:.1f}s lr={scheduler.get_last_lr()[0]:.2e}")
 
         if val_ssim > best_ssim:
             best_ssim = val_ssim
             ckpt_path = os.path.join(args.checkpoint_dir, "best_model.pt")
-            torch.save(model.state_dict(), ckpt_path)
+            torch.save(unwrap(model).state_dict(), ckpt_path)
             print(f"  -> New best SSIM ({best_ssim:.4f}), saved to {ckpt_path}")
 
         if epoch % args.save_every == 0:
-            torch.save(model.state_dict(),
+            torch.save(unwrap(model).state_dict(),
                        os.path.join(args.checkpoint_dir, f"epoch_{epoch}.pt"))
 
         # Full resumable state, overwritten every epoch (small + lets you
@@ -244,7 +284,7 @@ def train(args):
         # rather than restarting those from scratch).
         torch.save({
             "epoch": epoch,
-            "model": model.state_dict(),
+            "model": unwrap(model).state_dict(),
             "optimizer": optimizer.state_dict(),
             "scheduler": scheduler.state_dict(),
             "scaler": scaler.state_dict(),
@@ -263,6 +303,11 @@ def parse_args():
     p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--checkpoint_dir", type=str, default="./checkpoints")
     p.add_argument("--save_every", type=int, default=10)
+    p.add_argument("--multi_gpu", action="store_true",
+                    help="Use DataParallel across all visible GPUs. Bump "
+                         "--batch_size accordingly (e.g. double it for 2 "
+                         "GPUs) so each GPU still gets a full per-GPU batch "
+                         "-- otherwise the parallelism overhead isn't worth it.")
     p.add_argument("--resume", type=str, default=None,
                     help="Path to a checkpoint to resume from. Accepts either "
                          "last_full_state.pt (restores optimizer/scheduler/scaler "
