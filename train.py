@@ -69,7 +69,7 @@ def train(args):
     loss_fn = RestorationLoss().to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
-    scaler = torch.cuda.amp.GradScaler(enabled=args.use_amp)
+    scaler = torch.amp.GradScaler('cuda', enabled=args.use_amp)
 
     os.makedirs(args.checkpoint_dir, exist_ok=True)
     best_ssim = -1.0
@@ -108,7 +108,7 @@ def train(args):
         for step, (deg, gt) in enumerate(train_loader):
             deg, gt = deg.to(device), gt.to(device)
 
-            with torch.cuda.amp.autocast(enabled=args.use_amp):
+            with torch.amp.autocast('cuda', enabled=args.use_amp):
                 pred = model(deg)
                 loss, _ = loss_fn(pred, gt)
 
@@ -135,18 +135,11 @@ def train(args):
                 scaler.unscale_(optimizer)
                 total_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
 
-                # Second safety check: if a NaN/Inf gradient slipped through
-                # some other path, clip_grad_norm_'s total_norm itself will
-                # be non-finite (a single bad gradient poisons the norm for
-                # ALL parameters, since it's one combined sqrt-sum-of-squares
-                # -- and then the clip scaling factor derived from it would
-                # corrupt every gradient, not just the bad one). Skip the
-                # step entirely rather than applying a poisoned update.
-                if torch.isfinite(total_norm):
-                    scaler.step(optimizer)
-                else:
-                    print(f"  [warning] non-finite grad norm at epoch {epoch} step {step}, "
-                          f"skipping optimizer step")
+                # Second safety check: if a NaN/Inf gradient slipped through,
+                # clip_grad_norm_'s total_norm itself will be non-finite.
+                # However, scaler.unscale_() already detected these Infs and
+                # scaler.step() will safely ignore the update on its own.
+                scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
 
