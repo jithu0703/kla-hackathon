@@ -68,7 +68,21 @@ def train(args):
 
     loss_fn = RestorationLoss().to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
+
+    # Short linear LR warmup before cosine annealing. Pairs with the
+    # zero-initialized residual head in model.py: right as that head starts
+    # moving away from zero and gradients begin reaching the upstream U-Net
+    # layers, a too-large LR from step 1 is a common cause of exactly the
+    # kind of gradual divergence that leads to non-finite weights a bit into
+    # training (rather than an immediate crash).
+    warmup_epochs = max(1, round(0.05 * args.epochs))
+    warmup_sched = torch.optim.lr_scheduler.LinearLR(
+        optimizer, start_factor=0.1, total_iters=warmup_epochs)
+    cosine_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(1, args.epochs - warmup_epochs))
+    scheduler = torch.optim.lr_scheduler.SequentialLR(
+        optimizer, schedulers=[warmup_sched, cosine_sched], milestones=[warmup_epochs])
+
     scaler = torch.amp.GradScaler(device, enabled=args.use_amp)
 
     os.makedirs(args.checkpoint_dir, exist_ok=True)
@@ -162,6 +176,23 @@ def train(args):
             if os.path.isfile(fallback_path):
                 model.load_state_dict(torch.load(fallback_path, map_location=device))
                 print(f"  Rolled back to {fallback_path}")
+                # Also reset optimizer momentum. Without this, AdamW's
+                # exp_avg/exp_avg_sq buffers still reflect the diverged
+                # trajectory that caused this rollback -- applying that
+                # stale momentum to the restored (good) weights on the very
+                # next step can walk them right back into the same
+                # instability. Scheduler/LR position is left untouched.
+                for state in optimizer.state.values():
+                    if "exp_avg" in state:
+                        state["exp_avg"].zero_()
+                    if "exp_avg_sq" in state:
+                        state["exp_avg_sq"].zero_()
+                    if "step" in state:
+                        if torch.is_tensor(state["step"]):
+                            state["step"].zero_()
+                        else:
+                            state["step"] = 0
+                print("  Reset optimizer momentum (kept LR schedule position).")
             else:
                 raise RuntimeError(
                     "Model weights are non-finite and no checkpoint exists to "
